@@ -1,0 +1,10 @@
+dist/
+.worktrees/
+__pycache__/
+*.py[cod]
+*.rehome
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+release-assets/

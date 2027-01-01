@@ -1,0 +1,221 @@
+export const inventory = {
+  gemini_home: "C:\\Users\\Me\\.gemini",
+  source_os: "windows" as const,
+  source_arch: "x86_64",
+  source_device_id: "11111111-1111-1111-1111-111111111111",
+  counts: {
+    projects: 2,
+    project_files: 18,
+    conversations: 5,
+    skills: 3,
+    plugins: 2,
+    generated_images: 4,
+    sqlite_threads: 5,
+  },
+  projects: [
+    {
+      project_id: "22222222-2222-2222-2222-222222222222",
+      name: "rehome-app",
+      source_path: "C:\\Work\\rehome-app",
+      source_available: true,
+      archive_path: "projects/22222222-2222-2222-2222-222222222222/files",
+      file_count: 12,
+      content_bytes: 2048,
+      config_archive_path:
+        "antigravity/config/projects/22222222-2222-2222-2222-222222222222.json",
+      folder_uri: "file:///c%3A/Work/rehome-app",
+      is_workspace_only: false,
+      is_sidecar_only: false,
+      git_remote: null,
+      git_branch: "main",
+      git_head: null,
+    },
+    {
+      project_id: "33333333-3333-3333-3333-333333333333",
+      name: "notes",
+      source_path: "C:\\Work\\notes",
+      source_available: true,
+      archive_path: "projects/33333333-3333-3333-3333-333333333333/files",
+      file_count: 6,
+      content_bytes: 1024,
+      config_archive_path:
+        "antigravity/config/projects/33333333-3333-3333-3333-333333333333.json",
+      folder_uri: "file:///c%3A/Work/notes",
+      is_workspace_only: false,
+      is_sidecar_only: false,
+      git_remote: null,
+      git_branch: null,
+      git_head: null,
+    },
+  ],
+  project_paths: ["C:\\Work\\rehome-app", "C:\\Work\\notes"],
+  conversations: [
+    {
+      task_id: "44444444-4444-4444-4444-444444444444",
+      project_id: "22222222-2222-2222-2222-222222222222",
+      title: "Desktop workflow",
+      updated_at: "2026-12-30T08:00:00Z",
+      content_hash: "abc",
+      archive_path:
+        "antigravity/conversations/44444444-4444-4444-4444-444444444444.db",
+      workspace_uris: ["file:///c%3A/Work/rehome-app"],
+      step_count: 10,
+      has_brain: true,
+      classification: null,
+    },
+    {
+      task_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      project_id: "33333333-3333-3333-3333-333333333333",
+      title: "Notes workflow",
+      updated_at: "2026-12-30T07:00:00Z",
+      content_hash: "def",
+      archive_path:
+        "antigravity/conversations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db",
+      workspace_uris: ["file:///c%3A/Work/notes"],
+      step_count: 4,
+      has_brain: false,
+      classification: {
+        parent_task_id: "44444444-4444-4444-4444-444444444444",
+        child_task_ids: [],
+        agent_path: "/root/review_notes",
+        agent_nickname: "Reviewer",
+        depth: 1,
+      },
+    },
+    {
+      task_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      project_id: null,
+      title: "General workflow",
+      updated_at: "2026-12-30T06:00:00Z",
+      content_hash: "ghi",
+      archive_path:
+        "antigravity/conversations/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.db",
+      workspace_uris: [],
+      step_count: 3,
+      has_brain: false,
+      classification: null,
+    },
+  ],
+  conversation_paths: [
+    "C:\\Users\\Me\\.gemini\\antigravity\\conversations\\44444444-4444-4444-4444-444444444444.db",
+  ],
+  summaries_db_path:
+    "C:\\Users\\Me\\.gemini\\antigravity\\conversation_summaries.db",
+  agyhub_proto_path:
+    "C:\\Users\\Me\\.gemini\\antigravity\\agyhub_summaries_proto.pb",
+  mcp_config_path: "C:\\Users\\Me\\.gemini\\config\\mcp_config.json",
+  skill_paths: [],
+  plugin_paths: [],
+  generated_image_paths: [],
+  skills: [
+    {
+      content_id: "10101010-1010-4010-8010-101010101010",
+      name: "imagegen",
+      source_path: "C:\\Users\\Me\\.gemini\\config\\skills\\imagegen",
+      relative_path: "config/skills/imagegen",
+      size_bytes: 2048,
+      thumbnail_data_url: null,
+      reveal_id: null,
+    },
+  ],
+  plugins: [
+    {
+      content_id: "20202020-2020-4020-8020-202020202020",
+      name: "github",
+      source_path: "C:\\Users\\Me\\.gemini\\config\\plugins\\github",
+      relative_path: "config/plugins/github",
+      size_bytes: 4096,
+      thumbnail_data_url: null,
+      reveal_id: null,
+    },
+  ],
+  generated_images: [
+    {
+      content_id: "30303030-3030-4030-8030-303030303030",
+      name: "result.png",
+      source_path:
+        "C:\\Users\\Me\\.gemini\\antigravity\\brain\\44444444-4444-4444-4444-444444444444\\result.png",
+      relative_path:
+        "brain/44444444-4444-4444-4444-444444444444/result.png",
+      size_bytes: 8192,
+      thumbnail_data_url: "data:image/png;base64,dGVzdA==",
+      reveal_id: "40404040-4040-4040-8040-404040404040",
+    },
+  ],
+  warnings: [],
+};
+
+export const preview = {
+  selection_id: "12121212-1212-4121-8121-121212121212",
+  package_path: "C:\\Transfers\\from-mac.rehome",
+  archive_hash: "4f92c9d8e1a0",
+  manifest: {
+    format: "antigravity-rehome",
+    schema_version: 1,
+    package_id: "55555555-5555-5555-5555-555555555555",
+    created_at: "2026-12-30T08:00:00Z",
+    source_os: "macos" as const,
+    source_arch: "aarch64",
+    source_device_id: "66666666-6666-6666-6666-666666666666",
+    source_gemini_home: "/Users/alice/.gemini",
+    mode: "full" as const,
+    parent_checkpoint: null,
+    counts: {
+      projects: 1,
+      project_files: 12,
+      conversations: 3,
+      skills: 2,
+      plugins: 1,
+      generated_images: 4,
+      sqlite_threads: 3,
+    },
+    projects: [],
+    conversations: [],
+    exclusions: { excluded_files: 6, excluded_bytes: 1200, rules: [] },
+  },
+  checksum_valid: true,
+  entries: [],
+  forbidden_files_total: 0,
+};
+
+export const basePlan = {
+  plan_id: "77777777-7777-7777-7777-777777777777",
+  package_path: preview.package_path,
+  package_id: preview.manifest.package_id,
+  archive_hash: preview.archive_hash,
+  target_gemini_home: inventory.gemini_home,
+  projects_root: "C:\\Restored Projects",
+  operations: [
+    {
+      package_source:
+        "projects/22222222-2222-2222-2222-222222222222/files/README.md",
+      target: "C:\\Restored Projects\\rehome-app\\README.md",
+      expected_previous_hash: null,
+      action: "add" as const,
+      rollback_required: true,
+    },
+  ],
+  sessions: [],
+  reference_rewrites: [],
+  bridge_verification: {
+    summaries_database: null,
+    agyhub_proto: null,
+    config_json: null,
+  },
+  conflict_count: 0,
+  required_bytes: 4096,
+};
+
+export const committedTransaction = {
+  transaction_id: "88888888-8888-8888-8888-888888888888",
+  package_id: preview.manifest.package_id,
+  created_at: "2026-12-30T09:00:00Z",
+  status: "committed" as const,
+  backup_root: "C:\\ReHome Backups",
+  transaction_backup_path:
+    "C:\\ReHome Backups\\88888888-8888-8888-8888-888888888888",
+  target_gemini_home: inventory.gemini_home,
+  projects_root: "C:\\Restored Projects",
+  restored_project_paths: ["C:\\Restored Projects\\rehome-app"],
+  changed_files: 8,
+};
