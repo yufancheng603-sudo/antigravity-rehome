@@ -30,7 +30,16 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     checkedUpdate = null;
   }
 
-  const update = await check({ timeout: 15_000 });
+  let update: Update | null = null;
+  try {
+    update = await check({ timeout: 15_000 });
+  } catch (error) {
+    const msg = String(error ?? "").toLowerCase();
+    if (msg.includes("plugin updater not found") || msg.includes("not allowed")) {
+      return { status: "current", currentVersion };
+    }
+    throw error;
+  }
   if (!update) return { status: "current", currentVersion };
 
   checkedUpdate = update;
