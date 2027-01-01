@@ -10,7 +10,6 @@ import shutil
 import sqlite3
 import subprocess
 import uuid
-import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -22,9 +21,10 @@ from .models import (
     RollbackReport,
     VerificationReport,
 )
-from .package import inspect_package, sha256_file
+from .package import inspect_package, inspect_package_metadata_fast, sha256_file
 from .paths import PathRewriter, local_path_to_uri, uri_to_local_path
-from .protobuf_wire import merge_agyhub_summaries, parse_agyhub_summaries, rewrite_proto_bytes
+from .protobuf_wire import inline_proto_media, merge_agyhub_summaries, parse_agyhub_summaries, rewrite_proto_bytes
+from .v2_archive import UnifiedPackageReader
 
 # Exact DDL observed in Antigravity's conversation_summaries.db
 SUMMARIES_SCHEMA_DDL = """
@@ -200,9 +200,9 @@ def rollback(backup_root: str, transaction_id: str) -> RollbackReport:
     return _rollback_from_journal(jp)
 
 
-def _rewrite_conversation_db(db_path: Path, rewriter: PathRewriter) -> int:
-    """Rewrite all Protobuf BLOB columns in a restored conversation SQLite DB. Returns count of rewritten blobs."""
-    if rewriter.is_noop:
+def _rewrite_conversation_db(db_path: Path, rewriter: PathRewriter, media_cas: Optional[dict[str, bytes]] = None) -> int:
+    """Re-inline media_cas and rewrite Protobuf BLOB columns in a restored conversation SQLite DB."""
+    if rewriter.is_noop and not media_cas:
         return 0
     rewritten_count = 0
     conn = sqlite3.connect(str(db_path))
@@ -210,15 +210,16 @@ def _rewrite_conversation_db(db_path: Path, rewriter: PathRewriter) -> int:
         cur = conn.cursor()
 
         # 1. trajectory_metadata_blob
-        cur.execute("SELECT id, data FROM trajectory_metadata_blob WHERE data IS NOT NULL")
-        updates = []
-        for row_id, blob in cur.fetchall():
-            new_blob, changed = rewrite_proto_bytes(bytes(blob), rewriter)
-            if changed:
-                updates.append((new_blob, row_id))
-                rewritten_count += 1
-        if updates:
-            cur.executemany("UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?", updates)
+        if not rewriter.is_noop:
+            cur.execute("SELECT id, data FROM trajectory_metadata_blob WHERE data IS NOT NULL")
+            updates = []
+            for row_id, blob in cur.fetchall():
+                new_blob, changed = rewrite_proto_bytes(bytes(blob), rewriter)
+                if changed:
+                    updates.append((new_blob, row_id))
+                    rewritten_count += 1
+            if updates:
+                cur.executemany("UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?", updates)
 
         # 2. steps table BLOB columns
         step_cols = ["metadata", "error_details", "permissions", "task_details", "render_info", "step_payload"]
@@ -229,9 +230,16 @@ def _rewrite_conversation_db(db_path: Path, rewriter: PathRewriter) -> int:
             for col_name, blob in zip(step_cols, row[1:]):
                 if blob is None:
                     continue
-                new_blob, changed = rewrite_proto_bytes(bytes(blob), rewriter)
+                cur_bytes = bytes(blob)
+                changed = False
+                if col_name in ("metadata", "render_info", "step_payload") and media_cas:
+                    cur_bytes, inlined = inline_proto_media(cur_bytes, media_cas)
+                    changed = changed or inlined
+                if not rewriter.is_noop:
+                    cur_bytes, rw_ch = rewrite_proto_bytes(cur_bytes, rewriter)
+                    changed = changed or rw_ch
                 if changed:
-                    col_updates[col_name] = new_blob
+                    col_updates[col_name] = cur_bytes
                     rewritten_count += 1
             if col_updates:
                 set_clause = ", ".join(f"{c} = ?" for c in col_updates.keys())
@@ -241,32 +249,49 @@ def _rewrite_conversation_db(db_path: Path, rewriter: PathRewriter) -> int:
                 )
 
         # 3. gen_metadata, executor_metadata, parent_references, battle_mode_infos
-        for tbl in ("gen_metadata", "executor_metadata", "parent_references", "battle_mode_infos"):
-            try:
-                cur.execute(f"SELECT idx, data FROM {tbl} WHERE data IS NOT NULL")
-            except sqlite3.OperationalError:
-                continue
-            tbl_updates = []
-            for idx, blob in cur.fetchall():
-                new_blob, changed = rewrite_proto_bytes(bytes(blob), rewriter)
-                if changed:
-                    tbl_updates.append((new_blob, idx))
-                    rewritten_count += 1
-            if tbl_updates:
-                if tbl == "gen_metadata":
-                    cur.executemany(
-                        "UPDATE gen_metadata SET data = ?, size = ? WHERE idx = ?",
-                        [(b, len(b), i) for b, i in tbl_updates],
-                    )
-                else:
-                    cur.executemany(f"UPDATE {tbl} SET data = ? WHERE idx = ?", tbl_updates)
+        if not rewriter.is_noop or media_cas:
+            for tbl in ("gen_metadata", "executor_metadata", "parent_references", "battle_mode_infos"):
+                can_media = bool(media_cas) and tbl in ("gen_metadata", "executor_metadata")
+                if rewriter.is_noop and not can_media:
+                    continue
+                try:
+                    cur.execute(f"SELECT idx, data FROM {tbl} WHERE data IS NOT NULL")
+                except sqlite3.OperationalError:
+                    continue
+                tbl_updates = []
+                for idx, blob in cur.fetchall():
+                    cur_bytes = bytes(blob)
+                    changed = False
+                    if can_media and media_cas:
+                        cur_bytes, inlined = inline_proto_media(cur_bytes, media_cas)
+                        changed = changed or inlined
+                    if not rewriter.is_noop:
+                        cur_bytes, rw_ch = rewrite_proto_bytes(cur_bytes, rewriter)
+                        changed = changed or rw_ch
+                    if changed:
+                        tbl_updates.append((cur_bytes, idx))
+                        rewritten_count += 1
+                if tbl_updates:
+                    if tbl == "gen_metadata":
+                        cur.executemany(
+                            "UPDATE gen_metadata SET data = ?, size = ? WHERE idx = ?",
+                            [(b, len(b), i) for b, i in tbl_updates],
+                        )
+                    else:
+                        cur.executemany(f"UPDATE {tbl} SET data = ? WHERE idx = ?", tbl_updates)
 
         conn.commit()
-        check = cur.execute("PRAGMA integrity_check").fetchone()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode = DELETE")
+        check = cur.execute("PRAGMA quick_check").fetchone()
         if not check or check[0] != "ok":
             raise RehomeError("restore_failed", f"conversation DB integrity check failed: {db_path}")
     finally:
         conn.close()
+    for suffix in ("-wal", "-shm"):
+        comp = Path(f"{db_path}{suffix}")
+        if comp.exists():
+            comp.unlink(missing_ok=True)
     return rewritten_count
 
 
@@ -314,24 +339,24 @@ def _rewrite_workspace_uris_json(raw_json: str, rewriter: PathRewriter, project_
 
 def _merge_summaries_and_agyhub(
     plan: RestorePlan,
-    zf: zipfile.ZipFile,
+    reader: UnifiedPackageReader,
     active_cids: set[str],
     rewriter: PathRewriter,
     journal: _TransactionJournal,
 ) -> tuple[int, int]:
     """Merge selected summary rows into conversation_summaries.db and agyhub_summaries_proto.pb."""
-    if "antigravity/metadata/summaries.json" not in zf.namelist() or not active_cids:
+    if not reader.has("antigravity/metadata/summaries.json") or not active_cids:
         return 0, 0
 
-    summaries_rows = json.loads(zf.read("antigravity/metadata/summaries.json").decode("utf-8"))
+    summaries_rows = json.loads(reader.read("antigravity/metadata/summaries.json").decode("utf-8"))
     fts_rows = (
-        json.loads(zf.read("antigravity/metadata/fts.json").decode("utf-8"))
-        if "antigravity/metadata/fts.json" in zf.namelist()
+        json.loads(reader.read("antigravity/metadata/fts.json").decode("utf-8"))
+        if reader.has("antigravity/metadata/fts.json")
         else []
     )
     parent_rows = (
-        json.loads(zf.read("antigravity/metadata/parents.json").decode("utf-8"))
-        if "antigravity/metadata/parents.json" in zf.namelist()
+        json.loads(reader.read("antigravity/metadata/parents.json").decode("utf-8"))
+        if reader.has("antigravity/metadata/parents.json")
         else []
     )
 
@@ -397,8 +422,8 @@ def _merge_summaries_and_agyhub(
 
             raw_blob: Optional[bytes] = None
             raw_arc = row.get("raw_summary_archive_path")
-            if raw_arc and raw_arc in zf.namelist():
-                orig_blob = zf.read(raw_arc)
+            if raw_arc and reader.has(raw_arc):
+                orig_blob = reader.read(raw_arc)
                 new_blob, changed = rewrite_proto_bytes(orig_blob, rewriter)
                 if changed:
                     rewritten_blobs += 1
@@ -504,11 +529,17 @@ def _merge_summaries_and_agyhub(
                 )
 
         conn.commit()
-        check = cur.execute("PRAGMA integrity_check").fetchone()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode = DELETE")
+        check = cur.execute("PRAGMA quick_check").fetchone()
         if not check or check[0] != "ok":
             raise RehomeError("restore_failed", "conversation_summaries.db integrity check failed")
     finally:
         conn.close()
+    for suffix in ("-wal", "-shm"):
+        comp = Path(f"{summaries_db}{suffix}")
+        if comp.exists():
+            comp.unlink(missing_ok=True)
 
     # Merge agyhub_summaries_proto.pb
     existing_pb = agyhub_pb.read_bytes() if agyhub_pb.is_file() else b""
@@ -522,12 +553,12 @@ def _merge_summaries_and_agyhub(
 
 def _merge_plugins_config_json(
     plan: RestorePlan,
-    zf: zipfile.ZipFile,
+    reader: UnifiedPackageReader,
     journal: _TransactionJournal,
 ) -> None:
-    if "antigravity/metadata/plugins_config.json" not in zf.namelist():
+    if not reader.has("antigravity/metadata/plugins_config.json"):
         return
-    imported = json.loads(zf.read("antigravity/metadata/plugins_config.json").decode("utf-8"))
+    imported = json.loads(reader.read("antigravity/metadata/plugins_config.json").decode("utf-8"))
     if not isinstance(imported, dict) or not imported:
         return
     cfg_path = Path(plan.target_gemini_home) / "config" / "config.json"
@@ -554,7 +585,7 @@ def _verify_restore(
     active_cids: set[str],
     rewriter: PathRewriter,
 ) -> VerificationReport:
-    verified = inspect_package(plan.package_path)
+    verified = inspect_package_metadata_fast(plan.package_path)
     pkg_ok = verified.checksum_valid and verified.archive_hash.lower() == plan.archive_hash.lower()
     forbidden_absent = verified.forbidden_files_total == 0
 
@@ -562,13 +593,8 @@ def _verify_restore(
     project_files_ok = True
     project_configs_ok = True
 
-    with zipfile.ZipFile(plan.package_path, "r") as zf:
-        raw_checksums = zf.read("checksums.sha256").decode("utf-8")
-        expected_hashes = {
-            line.split("  ", 1)[1]: line.split("  ", 1)[0].lower()
-            for line in raw_checksums.splitlines()
-            if "  " in line
-        }
+    with UnifiedPackageReader(plan.package_path) as reader:
+        expected_hashes = {k: v[0] for k, v in reader.entry_metadata_map().items()}
 
     for op in plan.operations:
         target = Path(op.target)
@@ -619,8 +645,8 @@ def _verify_restore(
             conversations_ok = False
             continue
         try:
-            conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
-            check = conn.execute("PRAGMA integrity_check").fetchone()
+            conn = sqlite3.connect(f"file:{db_p}?mode=ro&immutable=1", uri=True)
+            check = conn.execute("PRAGMA quick_check").fetchone()
             if not check or check[0] != "ok":
                 conversations_ok = False
             # Verify no unrewritten migrated source project URI remains in trajectory_metadata_blob
@@ -642,8 +668,8 @@ def _verify_restore(
         sdb = agy_dir / "conversation_summaries.db"
         if sdb.is_file():
             try:
-                conn = sqlite3.connect(f"file:{sdb}?mode=ro", uri=True)
-                check = conn.execute("PRAGMA integrity_check").fetchone()
+                conn = sqlite3.connect(f"file:{sdb}?mode=ro&immutable=1", uri=True)
+                check = conn.execute("PRAGMA quick_check").fetchone()
                 if not check or check[0] != "ok":
                     summaries_ok = False
                 cur = conn.cursor()
@@ -727,7 +753,8 @@ def apply_restore(plan: RestorePlan, options: RestoreOptions) -> RestoreReport:
             c.task_id for c in plan.conversations if c.action in ("import", "update")
         }
 
-        with zipfile.ZipFile(plan.package_path, "r") as zf:
+        with UnifiedPackageReader(plan.package_path) as reader:
+            media_cas = reader.load_media_cas()
             # 1. Restore planned files
             for op in plan.operations:
                 if op.action not in ("add", "update"):
@@ -736,7 +763,7 @@ def apply_restore(plan: RestorePlan, options: RestoreOptions) -> RestoreReport:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 journal.snapshot_before_write(target)
 
-                raw_data = zf.read(op.package_source)
+                raw_data = reader.read(op.package_source)
                 if op.category == "project_config":
                     final_data = _rewrite_project_config_json(
                         raw_data, plan.project_targets, rewriter, plan.target_os
@@ -767,18 +794,18 @@ def apply_restore(plan: RestorePlan, options: RestoreOptions) -> RestoreReport:
                         comp = Path(f"{target}{suffix}")
                         if comp.exists():
                             comp.unlink()
-                    rewritten_blobs += _rewrite_conversation_db(target, rewriter)
+                    rewritten_blobs += _rewrite_conversation_db(target, rewriter, media_cas)
 
                 restored_files += 1
 
             # 2. Merge conversation_summaries.db and agyhub_summaries_proto.pb
             merged_convs, summary_blobs = _merge_summaries_and_agyhub(
-                plan, zf, active_cids, rewriter, journal
+                plan, reader, active_cids, rewriter, journal
             )
             rewritten_blobs += summary_blobs
 
             # 3. Merge migrated plugins into target config/config.json
-            _merge_plugins_config_json(plan, zf, journal)
+            _merge_plugins_config_json(plan, reader, journal)
 
         journal.set_status("verifying")
         verification = _verify_restore(plan, active_cids, rewriter)

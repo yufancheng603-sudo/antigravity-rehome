@@ -21,6 +21,7 @@ RecoveryStatus = Literal[
 
 FORMAT_NAME = "antigravity-rehome"
 SCHEMA_VERSION = 1
+V2_SCHEMA_VERSION = 2
 
 
 class RehomeError(Exception):
@@ -59,6 +60,28 @@ class ProjectEntry:
     folder_uri: Optional[str] = None
     is_workspace_only: bool = False
     is_sidecar_only: bool = False
+    git_remote: Optional[str] = None
+    git_branch: Optional[str] = None
+    git_head: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "ProjectEntry":
+        return cls(
+            project_id=str(d["project_id"]),
+            name=str(d["name"]),
+            source_path=str(d["source_path"]),
+            source_available=bool(d.get("source_available", True)),
+            archive_path=str(d["archive_path"]),
+            file_count=int(d.get("file_count", 0)),
+            content_bytes=int(d.get("content_bytes", 0)),
+            config_archive_path=d.get("config_archive_path"),
+            folder_uri=d.get("folder_uri"),
+            is_workspace_only=bool(d.get("is_workspace_only", False)),
+            is_sidecar_only=bool(d.get("is_sidecar_only", False)),
+            git_remote=d.get("git_remote"),
+            git_branch=d.get("git_branch"),
+            git_head=d.get("git_head"),
+        )
 
 
 @dataclass
@@ -67,6 +90,32 @@ class ConversationClassification:
     child_task_ids: list[str] = field(default_factory=list)
     nesting_depth: int = 0
     agent_name: Optional[str] = None
+    fork_only: bool = False
+    required_source_id: Optional[str] = None
+    history_invalid: bool = False
+    linked_segments: bool = False
+    agent_path: Optional[str] = None
+    agent_nickname: Optional[str] = None
+    depth: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "ConversationClassification":
+        depth_val = d.get("depth")
+        nesting = int(d.get("nesting_depth", depth_val if depth_val is not None else 0))
+        agent_name = d.get("agent_name") or d.get("agent_nickname")
+        return cls(
+            parent_task_id=d.get("parent_task_id"),
+            child_task_ids=list(d.get("child_task_ids", [])),
+            nesting_depth=nesting,
+            agent_name=agent_name,
+            fork_only=bool(d.get("fork_only", False)),
+            required_source_id=d.get("required_source_id"),
+            history_invalid=bool(d.get("history_invalid", False)),
+            linked_segments=bool(d.get("linked_segments", False)),
+            agent_path=d.get("agent_path"),
+            agent_nickname=d.get("agent_nickname") or agent_name,
+            depth=int(depth_val) if depth_val is not None else nesting,
+        )
 
 
 @dataclass
@@ -127,13 +176,13 @@ class PackageManifest:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PackageManifest":
         counts = ContentCounts(**data.get("counts", {}))
-        projects = [ProjectEntry(**p) for p in data.get("projects", [])]
+        projects = [ProjectEntry.from_dict(p) for p in data.get("projects", [])]
         conversations = []
         for c in data.get("conversations", []):
             c_copy = dict(c)
             cls_data = c_copy.get("classification")
             c_copy["classification"] = (
-                ConversationClassification(**cls_data) if cls_data else None
+                ConversationClassification.from_dict(cls_data) if cls_data else None
             )
             conversations.append(ConversationEntry(**c_copy))
         exclusions = ExclusionSummary(**data.get("exclusions", {}))
@@ -192,6 +241,7 @@ class CreatePackageRequest:
     include_brain_logs: bool = False
     source_device_id: str = "00000000-0000-0000-0000-000000000000"
     replace_existing: bool = False
+    base_package_path: Optional[str] = None
 
 
 @dataclass
@@ -201,6 +251,9 @@ class CreatePackageReport:
     archive_hash: str
     bytes_written: int
     counts: ContentCounts
+    reused_files: int = 0
+    updated_files: int = 0
+    parent_package_id: Optional[str] = None
 
 
 @dataclass

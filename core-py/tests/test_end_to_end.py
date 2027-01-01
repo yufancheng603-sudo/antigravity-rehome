@@ -374,12 +374,18 @@ class TestEndToEndMigration(unittest.TestCase):
             rb_pb = dict(parse_agyhub_summaries((dst_agy / "agyhub_summaries_proto.pb").read_bytes()))
             self.assertEqual(set(rb_pb.keys()), {existing_cid})
 
-    def test_tampered_package_rejected(self) -> None:
+    def test_tampered_v2_and_legacy_v1_zip_compatibility(self) -> None:
+        from antigravity_rehome.v2_archive import (
+            V2_MAGIC,
+            is_v2_archive,
+            read_v2_metadata_fast,
+        )
+
         with tempfile.TemporaryDirectory(prefix="agy-tamper-") as tmp:
             root = Path(tmp).resolve()
-            src_gemini, _, pid, cid_parent, _ = _build_source_fixture(root)
+            src_gemini, src_proj, pid, cid_parent, _ = _build_source_fixture(root)
             pkg_path = root / "tamper.rehome"
-            create_package(
+            r1 = create_package(
                 CreatePackageRequest(
                     gemini_home=str(src_gemini),
                     output_path=str(pkg_path),
@@ -387,16 +393,67 @@ class TestEndToEndMigration(unittest.TestCase):
                     conversation_ids=[cid_parent],
                 )
             )
-            # Rewrite one payload inside zip without updating checksums.sha256
-            tampered = root / "tampered.rehome"
-            with zipfile.ZipFile(pkg_path, "r") as zin, zipfile.ZipFile(tampered, "w") as zout:
+            self.assertTrue(is_v2_archive(pkg_path))
+            self.assertEqual(pkg_path.read_bytes()[:8], V2_MAGIC)
+
+            # 1. Tamper a data block byte inside v2 archive -> inspect detects checksum_valid == False
+            tampered_data = bytearray(pkg_path.read_bytes())
+            tampered_data[24] ^= 0xFF
+            tampered_v2 = root / "tampered_v2.rehome"
+            tampered_v2.write_bytes(bytes(tampered_data))
+            preview_bad = inspect_package(str(tampered_v2))
+            self.assertFalse(preview_bad.checksum_valid)
+
+            # 2. Append-only in-place overlay update (generation 1 -> 2)
+            (src_proj / "README.md").write_text("# Alpha App Updated v2\n", encoding="utf-8")
+            r2 = create_package(
+                CreatePackageRequest(
+                    gemini_home=str(src_gemini),
+                    output_path=str(pkg_path),
+                    project_ids=[pid],
+                    conversation_ids=[cid_parent],
+                    replace_existing=True,
+                    base_package_path=str(pkg_path),
+                )
+            )
+            self.assertEqual(r2.parent_package_id, r1.package_id)
+            self.assertGreater(r2.reused_files, 0)
+            self.assertGreater(r2.updated_files, 0)
+            meta2 = read_v2_metadata_fast(pkg_path)
+            self.assertEqual(meta2.index.generation, 2)
+            self.assertGreater(meta2.footer.prev_footer_end, 0)
+            preview2 = inspect_package(str(pkg_path))
+            self.assertTrue(preview2.checksum_valid)
+            self.assertEqual(preview2.manifest.schema_version, 2)
+
+            # 3. Legacy v1 ZIP backward-compatible inspect, tamper detection & restore
+            from antigravity_rehome.v2_archive import UnifiedPackageReader
+
+            v1_zip = root / "legacy_v1.rehome"
+            v1_tampered = root / "legacy_v1_tampered.rehome"
+            v1_manifest = dict(preview2.manifest.to_dict())
+            v1_manifest["schema_version"] = 1
+            checksum_lines = []
+            with UnifiedPackageReader(pkg_path) as rd, zipfile.ZipFile(v1_zip, "w", zipfile.ZIP_DEFLATED) as zout:
+                entries_meta = rd.entry_metadata_map()
+                for entry_name in sorted(entries_meta.keys()):
+                    blob = rd.read(entry_name)
+                    zout.writestr(entry_name, blob)
+                    checksum_lines.append(f"{entries_meta[entry_name][0]}  {entry_name}\n")
+                zout.writestr("checksums.sha256", "".join(checksum_lines).encode("utf-8"))
+                zout.writestr("manifest.json", json.dumps(v1_manifest).encode("utf-8"))
+            self.assertFalse(is_v2_archive(v1_zip))
+            v1_prev = inspect_package(str(v1_zip))
+            self.assertTrue(v1_prev.checksum_valid)
+            self.assertEqual(v1_prev.manifest.schema_version, 1)
+
+            with zipfile.ZipFile(v1_zip, "r") as zin, zipfile.ZipFile(v1_tampered, "w") as zout:
                 for info in zin.infolist():
                     data = zin.read(info.filename)
                     if info.filename.endswith("README.md"):
                         data = b"# TAMPERED!\n"
                     zout.writestr(info, data)
-            preview = inspect_package(str(tampered))
-            self.assertFalse(preview.checksum_valid)
+            self.assertFalse(inspect_package(str(v1_tampered)).checksum_valid)
 
     def test_cross_os_win_to_macos_path_mapping_and_cli(self) -> None:
         """Verify Windows -> macOS target_os mapping generates POSIX URIs & rewrites Protobuf cleanly."""

@@ -6,7 +6,7 @@ use crate::core::{
         PlannedOperation, PlannedSession, ReferenceRewrite, ReferenceRewriteKind, RestorePlan,
         SessionAction, SourceOs, TargetInventory,
     },
-    package::{inspect_package_for_planning, sha256_file},
+    package::{inspect_package_metadata_fast, sha256_file},
     paths::{
         agents_skills_root, allocate_project_dir_names, canonical_path_key, normal_project_path,
         normalize_entry, uri_to_local_path,
@@ -38,7 +38,7 @@ pub fn build_restore_plan_with_conflict_resolution(
     projects_root: &Path,
     conflict_resolution: Option<FileConflictResolution>,
 ) -> Result<RestorePlan, RehomeError> {
-    let verified = inspect_package_for_planning(&package.package_path)?;
+    let verified = inspect_package_metadata_fast(&package.package_path, |_| {})?;
     if !verified.preview.checksum_valid {
         return Err(RehomeError::new(
             ErrorCode::ChecksumMismatch,

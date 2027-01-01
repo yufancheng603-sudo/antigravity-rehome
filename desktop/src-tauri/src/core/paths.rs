@@ -2,6 +2,7 @@ use crate::core::{
     error::{ErrorCode, RehomeError},
     models::SourceOs,
 };
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -244,7 +245,7 @@ struct RewriteRule {
 #[derive(Debug, Clone)]
 pub struct PathRewriter {
     rules: Vec<RewriteRule>,
-    byte_needles: Vec<Vec<u8>>,
+    matcher: Option<AhoCorasick>,
 }
 
 impl PathRewriter {
@@ -384,10 +385,16 @@ impl PathRewriter {
             }
         }
 
-        Self {
-            rules,
-            byte_needles,
-        }
+        let matcher = if byte_needles.is_empty() {
+            None
+        } else {
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .build(&byte_needles)
+                .ok()
+        };
+
+        Self { rules, matcher }
     }
 
     pub fn is_noop(&self) -> bool {
@@ -395,13 +402,10 @@ impl PathRewriter {
     }
 
     pub fn may_match_bytes(&self, buf: &[u8]) -> bool {
-        if self.byte_needles.is_empty() || buf.is_empty() {
+        if buf.is_empty() {
             return false;
         }
-        let lower: Vec<u8> = buf.iter().map(u8::to_ascii_lowercase).collect();
-        self.byte_needles
-            .iter()
-            .any(|needle| find_subslice(&lower, needle).is_some())
+        self.matcher.as_ref().is_some_and(|ac| ac.is_match(buf))
     }
 
     pub fn rewrite_text(&self, text: &str) -> String {
@@ -428,13 +432,6 @@ impl PathRewriter {
         }
         out
     }
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn is_path_boundary(next: Option<u8>) -> bool {

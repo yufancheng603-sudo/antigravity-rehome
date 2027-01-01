@@ -275,14 +275,35 @@ impl PinnedParent {
     }
 
     pub(crate) fn replace_bytes(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
-        self.replace_with(name, |file| file.write_all(bytes))
+        self.replace_with(name, true, |file| file.write_all(bytes))
+    }
+
+    pub(crate) fn replace_bytes_fast(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        self.replace_with(name, false, |file| file.write_all(bytes))
     }
 
     pub(crate) fn replace_file(&self, source: &Path, name: &OsStr) -> io::Result<()> {
         let mut source = fs::File::open(source)?;
-        self.replace_with(name, |destination| {
+        self.replace_with(name, true, |destination| {
             io::copy(&mut source, destination).map(|_| ())
         })
+    }
+
+    pub(crate) fn replace_from_sibling(
+        &self,
+        sibling_temp_name: &OsStr,
+        target_name: &OsStr,
+    ) -> io::Result<()> {
+        validate_name(sibling_temp_name)?;
+        validate_name(target_name)?;
+        self.verify_location()
+            .map_err(|error| io_stage("verify pinned parent", error))?;
+        replace_at(self, sibling_temp_name, target_name, true)
+            .map_err(|error| io_stage("replace pinned target from sibling", error))?;
+        self.verify_location()
+            .map_err(|error| io_stage("verify pinned parent after replace", error))?;
+        sync_directory_handle(&self.directory)
+            .map_err(|error| io_stage("sync pinned parent", error))
     }
 
     pub(crate) fn install_file_if_absent(&self, source: &Path, name: &OsStr) -> io::Result<()> {
@@ -366,6 +387,7 @@ impl PinnedParent {
     fn replace_with(
         &self,
         name: &OsStr,
+        durable_sync: bool,
         write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     ) -> io::Result<()> {
         validate_name(name)?;
@@ -376,20 +398,28 @@ impl PinnedParent {
         let write_result = (|| {
             write(&mut temporary)
                 .map_err(|error| io_stage("write pinned temporary file", error))?;
-            temporary
-                .sync_all()
-                .map_err(|error| io_stage("flush pinned temporary file", error))
+            if durable_sync {
+                temporary
+                    .sync_all()
+                    .map_err(|error| io_stage("flush pinned temporary file", error))
+            } else {
+                Ok(())
+            }
         })();
         drop(temporary);
         let result = write_result.and_then(|()| {
             self.verify_location()
                 .map_err(|error| io_stage("verify pinned parent", error))?;
-            replace_at(self, temporary_name, name)
+            replace_at(self, temporary_name, name, durable_sync)
                 .map_err(|error| io_stage("replace pinned target", error))?;
             self.verify_location()
                 .map_err(|error| io_stage("verify pinned parent after replace", error))?;
-            sync_directory_handle(&self.directory)
-                .map_err(|error| io_stage("sync pinned parent", error))
+            if durable_sync {
+                sync_directory_handle(&self.directory)
+                    .map_err(|error| io_stage("sync pinned parent", error))
+            } else {
+                Ok(())
+            }
         });
         if result.is_err() {
             let _ = remove_at(self, temporary_name);
@@ -619,7 +649,12 @@ fn open_file_for_write_at(parent: &PinnedParent, name: &OsStr) -> io::Result<fs:
 }
 
 #[cfg(windows)]
-fn replace_at(parent: &PinnedParent, source: &OsStr, destination: &OsStr) -> io::Result<()> {
+fn replace_at(
+    parent: &PinnedParent,
+    source: &OsStr,
+    destination: &OsStr,
+    write_through: bool,
+) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
@@ -627,13 +662,12 @@ fn replace_at(parent: &PinnedParent, source: &OsStr, destination: &OsStr) -> io:
     parent.verify_location()?;
     let source = windows_api_path(&parent.path.join(source));
     let destination = windows_api_path(&parent.path.join(destination));
-    let moved = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
+    let flags = if write_through {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_REPLACE_EXISTING
     };
+    let moved = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
     if moved == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -802,7 +836,12 @@ fn openat(
 }
 
 #[cfg(unix)]
-fn replace_at(parent: &PinnedParent, source: &OsStr, destination: &OsStr) -> io::Result<()> {
+fn replace_at(
+    parent: &PinnedParent,
+    source: &OsStr,
+    destination: &OsStr,
+    _write_through: bool,
+) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let source = unix_name(source)?;
     let destination = unix_name(destination)?;

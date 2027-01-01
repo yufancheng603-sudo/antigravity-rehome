@@ -186,6 +186,8 @@ pub struct CreatePackageRequest {
     pub include_mcp_config: bool,
     #[serde(default)]
     pub include_brain_logs: bool,
+    #[serde(default)]
+    pub base_package_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -194,6 +196,34 @@ pub struct CreatePackageReport {
     pub package_id: Uuid,
     pub bytes_written: u64,
     pub counts: ContentCounts,
+    #[serde(default)]
+    pub reused_files: u64,
+    #[serde(default)]
+    pub updated_files: u64,
+    #[serde(default)]
+    pub parent_package_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BasePackageMatch {
+    pub package_path: PathBuf,
+    pub package_id: Uuid,
+    pub archive_hash: String,
+    pub created_at: String,
+    pub source_os: SourceOs,
+    pub previous_counts: ContentCounts,
+    pub matched_project_ids: Vec<Uuid>,
+    pub matched_conversation_ids: Vec<Uuid>,
+    pub matched_skill_ids: Vec<Uuid>,
+    pub matched_plugin_ids: Vec<Uuid>,
+    pub matched_generated_image_ids: Vec<Uuid>,
+    pub include_mcp_config: bool,
+    pub include_brain_logs: bool,
+    pub new_conversation_ids: Vec<Uuid>,
+    pub updated_conversation_ids: Vec<Uuid>,
+    pub new_project_ids: Vec<Uuid>,
+    pub missing_projects_count: usize,
+    pub missing_conversations_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -390,6 +420,36 @@ pub struct TransactionSummary {
     pub projects_root: PathBuf,
     pub restored_project_paths: Vec<PathBuf>,
     pub changed_files: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressPhase {
+    Preparing,
+    Scanning,
+    Staging,
+    Writing,
+    BackingUp,
+    Restoring,
+    Rewriting,
+    Merging,
+    Verifying,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationProgress {
+    pub phase: ProgressPhase,
+    pub current_item: Option<String>,
+    pub completed_files: u64,
+    pub total_files: u64,
+    pub remaining_files: u64,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub elapsed_ms: u64,
+    pub eta_seconds: Option<u64>,
+    #[serde(default)]
+    pub recent_items: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

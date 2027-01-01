@@ -8,6 +8,7 @@ use crate::core::{
     paths::{canonical_path_key, normal_project_path, uri_to_local_path},
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
@@ -79,9 +80,29 @@ pub fn discover_antigravity(
     discover_antigravity_with_context(override_home, &DiscoveryContext::from_process_environment())
 }
 
+/// Fast discovery path for packaging/overlay updates: skips expensive image thumbnail
+/// decoding and recursive plugin/skill byte summing that packaging never reads.
+pub(crate) fn discover_antigravity_for_packaging(
+    override_home: Option<PathBuf>,
+) -> Result<AntigravityInventory, RehomeError> {
+    discover_antigravity_internal(
+        override_home,
+        &DiscoveryContext::from_process_environment(),
+        false,
+    )
+}
+
 pub fn discover_antigravity_with_context(
     override_home: Option<PathBuf>,
     context: &DiscoveryContext,
+) -> Result<AntigravityInventory, RehomeError> {
+    discover_antigravity_internal(override_home, context, true)
+}
+
+fn discover_antigravity_internal(
+    override_home: Option<PathBuf>,
+    context: &DiscoveryContext,
+    compute_ui_previews: bool,
 ) -> Result<AntigravityInventory, RehomeError> {
     let requested = resolve_gemini_home(override_home, context)?;
     let meta = fs::symlink_metadata(&requested).map_err(|_| {
@@ -129,13 +150,13 @@ pub fn discover_antigravity_with_context(
     let (conversations, conversation_paths, summaries_db_path, agyhub_proto_path) =
         discover_conversations(&agy_dir, &projects, &mut warnings);
 
-    let skills = discover_skills(&config_dir, &gemini_home);
+    let skills = discover_skills(&config_dir, &gemini_home, compute_ui_previews);
     let skill_paths: Vec<PathBuf> = skills.iter().map(|s| s.source_path.clone()).collect();
 
-    let plugins = discover_plugins(&config_dir);
+    let plugins = discover_plugins(&config_dir, compute_ui_previews);
     let plugin_paths: Vec<PathBuf> = plugins.iter().map(|p| p.source_path.clone()).collect();
 
-    let generated_images = discover_generated_images(&agy_dir);
+    let generated_images = discover_generated_images(&agy_dir, compute_ui_previews);
     let generated_image_paths: Vec<PathBuf> = generated_images
         .iter()
         .map(|img| img.source_path.clone())
@@ -503,7 +524,11 @@ fn discover_conversations(
     )
 }
 
-fn discover_skills(config_dir: &Path, gemini_home: &Path) -> Vec<OptionalContentEntry> {
+fn discover_skills(
+    config_dir: &Path,
+    gemini_home: &Path,
+    compute_sizes: bool,
+) -> Vec<OptionalContentEntry> {
     let mut skills = Vec::new();
     let mut seen = HashSet::new();
     let mut scan = |root: PathBuf, prefix: &str| {
@@ -530,7 +555,11 @@ fn discover_skills(config_dir: &Path, gemini_home: &Path) -> Vec<OptionalContent
                 .and_then(|n| n.to_str())
                 .unwrap_or("skill")
                 .to_owned();
-            let size_bytes = filtered_dir_bytes(skill_dir, false);
+            let size_bytes = if compute_sizes {
+                filtered_dir_bytes(skill_dir, false)
+            } else {
+                0
+            };
             let content_id = Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("skill:{rel_key}").as_bytes());
             skills.push(OptionalContentEntry {
                 content_id,
@@ -551,7 +580,7 @@ fn discover_skills(config_dir: &Path, gemini_home: &Path) -> Vec<OptionalContent
     skills
 }
 
-fn discover_plugins(config_dir: &Path) -> Vec<OptionalContentEntry> {
+fn discover_plugins(config_dir: &Path, compute_sizes: bool) -> Vec<OptionalContentEntry> {
     let plugins_dir = config_dir.join("plugins");
     let Ok(entries) = fs::read_dir(&plugins_dir) else {
         return Vec::new();
@@ -563,49 +592,56 @@ fn discover_plugins(config_dir: &Path) -> Vec<OptionalContentEntry> {
         .map(|obj| obj.keys().cloned().collect())
         .unwrap_or_default();
 
-    let mut plugins = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-            continue;
-        };
-        let has_manifest = path.join("plugin.json").is_file()
-            || path.join(".claude-plugin").join("plugin.json").is_file()
-            || path.join("manifest.json").is_file()
-            || path.join("mcp_config.json").is_file()
-            || path.join("skills").is_dir()
-            || registered.contains(&name);
-        if !has_manifest {
-            continue;
-        }
-        let size_bytes = filtered_dir_bytes(&path, true);
-        let content_id = Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("plugin:{name}").as_bytes());
-        plugins.push(OptionalContentEntry {
-            content_id,
-            name: name.clone(),
-            source_path: path,
-            relative_path: format!("config/plugins/{name}"),
-            size_bytes,
-            thumbnail_data_url: None,
-            reveal_id: None,
-        });
-    }
+    let candidates: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            let name = path.file_name().and_then(|n| n.to_str())?.to_owned();
+            let has_manifest = path.join("plugin.json").is_file()
+                || path.join(".claude-plugin").join("plugin.json").is_file()
+                || path.join("manifest.json").is_file()
+                || path.join("mcp_config.json").is_file()
+                || path.join("skills").is_dir()
+                || registered.contains(&name);
+            has_manifest.then_some((name, path))
+        })
+        .collect();
+
+    let mut plugins: Vec<OptionalContentEntry> = candidates
+        .into_par_iter()
+        .map(|(name, path)| {
+            let size_bytes = if compute_sizes {
+                filtered_dir_bytes(&path, true)
+            } else {
+                0
+            };
+            let content_id =
+                Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("plugin:{name}").as_bytes());
+            OptionalContentEntry {
+                content_id,
+                name: name.clone(),
+                source_path: path,
+                relative_path: format!("config/plugins/{name}"),
+                size_bytes,
+                thumbnail_data_url: None,
+                reveal_id: None,
+            }
+        })
+        .collect();
     plugins.sort_by(|a, b| a.name.cmp(&b.name));
     plugins
 }
 
-fn discover_generated_images(agy_dir: &Path) -> Vec<OptionalContentEntry> {
+fn discover_generated_images(agy_dir: &Path, compute_thumbnails: bool) -> Vec<OptionalContentEntry> {
     let brain_dir = agy_dir.join("brain");
     let Ok(convs) = fs::read_dir(&brain_dir) else {
         return Vec::new();
     };
-    let mut images = Vec::new();
+    let mut raw_images: Vec<(String, PathBuf, String, u64)> = Vec::new();
     for conv in convs.flatten() {
         let conv_dir = conv.path();
         let Ok(meta) = fs::symlink_metadata(&conv_dir) else {
@@ -640,19 +676,30 @@ fn discover_generated_images(agy_dir: &Path) -> Vec<OptionalContentEntry> {
                 continue;
             };
             let rel = format!("brain/{cid}/{name}");
-            let content_id = Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("image:{rel}").as_bytes());
-            let thumbnail_data_url = make_thumbnail(&p);
-            images.push(OptionalContentEntry {
+            raw_images.push((name, p, rel, cm.len()));
+        }
+    }
+    let mut images: Vec<OptionalContentEntry> = raw_images
+        .into_par_iter()
+        .map(|(name, p, rel, size_bytes)| {
+            let content_id =
+                Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("image:{rel}").as_bytes());
+            let thumbnail_data_url = if compute_thumbnails {
+                make_thumbnail(&p)
+            } else {
+                None
+            };
+            OptionalContentEntry {
                 content_id,
                 name,
                 source_path: p,
                 relative_path: rel,
-                size_bytes: cm.len(),
+                size_bytes,
                 thumbnail_data_url,
                 reveal_id: None,
-            });
-        }
-    }
+            }
+        })
+        .collect();
     images.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     images
 }

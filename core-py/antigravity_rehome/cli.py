@@ -42,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pack.add_argument("--all-plugins", action="store_true", help="Include all plugins")
     p_pack.add_argument("--include-mcp", action="store_true", help="Include ~/.gemini/config/mcp_config.json")
     p_pack.add_argument("--include-brain-logs", action="store_true", help="Include brain/.system_generated/logs")
+    p_pack.add_argument("--base-package", default=None, help="Existing .rehome package to incrementally update (append-only in-place)")
     p_pack.add_argument("--replace", action="store_true", help="Overwrite existing output file")
 
     p_insp = sub.add_parser("inspect", help="Verify checksums and inspect a .rehome archive.")
@@ -97,7 +98,8 @@ def main(argv: list[str] | None = None) -> int:
                     plugin_ids=plids,
                     include_mcp_config=args.include_mcp,
                     include_brain_logs=args.include_brain_logs,
-                    replace_existing=args.replace,
+                    replace_existing=args.replace or bool(args.base_package and Path(args.base_package).resolve() == Path(args.output).resolve()),
+                    base_package_path=args.base_package,
                 )
             )
             _print_json(asdict(report))

@@ -25,6 +25,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
             workflow::discover_antigravity,
+            workflow::load_existing_package_for_update,
             workflow::create_package,
             workflow::inspect_package,
             workflow::build_restore_plan,

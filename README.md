@@ -6,7 +6,7 @@
 
 ## 下载与安装
 
-- **Windows x64 安装包**：前往 [Releases](https://github.com/yufancheng603-sudo/antigravity-rehome/releases/latest) 下载 `Antigravity.ReHome_*_x64-setup.exe`
+- **Windows x64 安装包 / 绿色免安装版**：前往 [Releases](https://github.com/yufancheng603-sudo/antigravity-rehome/releases/latest) 下载 `Antigravity-ReHome_*_x64-setup.exe`（安装包）或 `Antigravity-ReHome_*_x64-portable.exe`（绿色便携版，双击即用）
 - **macOS（Universal）**：推送/发版后可由 GitHub Actions 自动构建 `.dmg`（或本地运行 `npm run tauri build`）
 
 换电脑或重装系统时，将 Antigravity 的**项目代码、历史对话（含父子子 Agent 轨迹）、Brain 产物、Skills、插件与 MCP 配置**打包为一个带 SHA-256 校验的 `.rehome` 离线迁移包，在新电脑上自动重写路径并合并进本机数据库。
@@ -19,6 +19,9 @@
 | **历史对话与索引** | `conversations/<id>.db`、`conversation_summaries.db`（含 FTS5 与 `conversation_parents`）、`agyhub_summaries_proto.pb` | 导出采用 **SQLite 在线备份快照**防 WAL 撕裂；导入采用**无损 Protobuf 线格式重写器**递归更新所有路径与 URI（保护非 Protobuf 二进制块如 `f15`），并与目标机现有记录**无损合并**而非覆盖 |
 | **Brain 产物与附属文件** | `brain/<id>/` 文档/图片/`scratch/`/`.user_uploaded/`、`annotations/`、`chapter_titles/`、`voice_chats/` | 自动排除 `.tempmediaStorage/` 与 `browser_sandbox/` 临时缓存，重写 Markdown/JSON 内嵌路径 |
 | **Skills / 插件 / MCP** | `config/skills/`、`.agents/skills/`、`config/plugins/`、`config/config.json`、可选 `config/mcp_config.json` | 保留插件 OAuth 提供商声明（`auth.json`/`remote_auth.json`），自动重写插件 `mcp_config.json` 中的 `~/.gemini` 与项目路径，合并插件注册表到目标 `config.json` |
+| **实时可视化迁移进度** | 导出 & 导入全流程进度流 | 实时展示总体进度条与百分比（0%–100%）、当前处理文件、已完成/剩余未迁移文件数、已处理体积、已用时与动态预计剩余时间（ETA），以及滚动更新的已迁移文件明细列表 |
+| **新一代 `.rehome` v2 极速高压缩引擎** | 多线程 Solid Zstd + 内容寻址去重 + O(delta) 原地追加 | 采用 `ARH2` 二进制容器（多核并行 Solid Zstd + 64MB 长距离匹配 + SHA-256 去重 + 媒体零重压），对比 v1 压缩体积大幅缩减一半以上；同时完全向下兼容读取与恢复旧版 v1 ZIP `.rehome` 包 |
+| **叠加更新已有迁移包** | 基于已有 `.rehome` 原地 O(delta) 追加更新 | 选中之前导出的 `.rehome` 毫秒级读取尾部索引、自动恢复上次勾选并标出新增与有新消息的对话（支持一键全选新增）；未变文件直接复用原块指针，原地更新直接向文件尾追加增量块与新索引（异常自动截断回滚），毫秒级完成叠加更新 |
 | **安全隔离与原子回滚** | 全量事务日志 + 自动备份 | 永不打包登录态（`antigravity-unified-session`、`plugin-secrets.json`、Cookies、`.env`、私钥）；导入/回滚前检查 `Antigravity` 进程已退出；任一步失败自动回滚 |
 
 ## 目录结构
@@ -39,7 +42,7 @@ $env:PYTHONPATH = ".\core-py"
 # 1. 扫描本机 Antigravity 数据
 python -m antigravity_rehome.cli discover
 
-# 2. 打包迁移包（导出后把 .rehome 传到新电脑）
+# 2. 打包迁移包（导出后把 .rehome 传到新电脑；使用 --base-package 可原地增量叠加更新）
 python -m antigravity_rehome.cli pack --output D:\handoff.rehome --all-projects --all-conversations --all-skills --all-plugins
 
 # 3. 在新电脑校验迁移包

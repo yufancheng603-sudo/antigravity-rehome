@@ -114,6 +114,8 @@ mod tests {
                 generated_image_ids: vec![],
                 include_mcp_config: false,
                 include_brain_logs: false,
+                base_selection_id: None,
+                update_in_place: false,
             },
             PathBuf::from("C:\\selected\\handoff.rehome"),
         )

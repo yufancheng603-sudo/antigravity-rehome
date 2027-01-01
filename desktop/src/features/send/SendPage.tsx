@@ -1,6 +1,7 @@
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
   type RefObject,
@@ -13,16 +14,25 @@ import {
   FileArchive,
   FolderOpen,
   Image,
+  Layers,
   LoaderCircle,
   MessageSquareText,
   PackagePlus,
   Puzzle,
+  RefreshCw,
   Sparkles,
 } from "lucide-react";
 
+import MigrationProgressView, {
+  type MigratedFileEntry,
+} from "../../components/MigrationProgressView";
 import StepBar from "../../components/StepBar";
 import SelectionCheckbox from "../../components/SelectionCheckbox";
-import { createPackage, openPath, type ExportStage } from "../../lib/api";
+import {
+  createPackage,
+  loadExistingPackageForUpdate,
+  openPath,
+} from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import SupportPanel from "../support/SupportPanel";
 import {
@@ -32,6 +42,8 @@ import {
   type AntigravityInventory,
   type ConversationEntry,
   type CreatePackageReport,
+  type LoadedBasePackage,
+  type MigrationProgress,
   type OptionalContentEntry,
 } from "../../lib/types";
 
@@ -59,14 +71,6 @@ function rolloutBasename(path: string) {
   return path.split(/[\\/]/).at(-1) ?? "";
 }
 
-const exportStageLabels = {
-  choosing: "请选择迁移包的保存位置。",
-  preparing: "正在检查所选内容",
-  staging: "正在整理迁移内容",
-  writing: "正在写入迁移包",
-  verifying: "正在校验迁移包",
-} as const;
-
 export default function SendPage({
   headingRef,
   inventory,
@@ -86,8 +90,14 @@ export default function SendPage({
   const [includeMcpConfig, setIncludeMcpConfig] = useState(false);
   const [includeBrainLogs, setIncludeBrainLogs] = useState(false);
   const [report, setReport] = useState<CreatePackageReport | null>(null);
-  const [exportStage, setExportStage] = useState<ExportStage | "choosing" | null>(null);
-  const busy = exportStage !== null;
+  const [basePackage, setBasePackage] = useState<LoadedBasePackage | null>(null);
+  const [baseLoadState, setBaseLoadState] = useState<"picking" | "running" | null>(null);
+  const [exportState, setExportState] = useState<"choosing" | "running" | null>(null);
+  const [exportMode, setExportMode] = useState<"export" | "overlay">("export");
+  const [exportProgress, setExportProgress] = useState<MigrationProgress | null>(null);
+  const [migratedFiles, setMigratedFiles] = useState<MigratedFileEntry[]>([]);
+  const nextEntryId = useRef(1);
+  const busy = exportState !== null || baseLoadState !== null;
   const [error, setError] = useState<string | null>(null);
   const [failedChat, setFailedChat] = useState<string | null>(null);
   const [historyIssue, setHistoryIssue] = useState(false);
@@ -129,6 +139,28 @@ export default function SendPage({
   const exportableConversations = useMemo(
     () => inventory?.conversations.filter((item) => !isUnsupportedConversation(item, inventory.unsupported_conversation_paths)) ?? [],
     [inventory],
+  );
+  const baseNewConvIds = useMemo(
+    () => new Set(basePackage?.new_conversation_ids ?? []),
+    [basePackage],
+  );
+  const baseUpdatedConvIds = useMemo(
+    () => new Set(basePackage?.updated_conversation_ids ?? []),
+    [basePackage],
+  );
+  const baseMatchedConvIds = useMemo(
+    () => new Set(basePackage?.matched_conversation_ids ?? []),
+    [basePackage],
+  );
+  const unselectedNewConvIds = useMemo(
+    () =>
+      exportableConversations
+        .filter(
+          (item) =>
+            baseNewConvIds.has(item.task_id) && !conversations.has(item.task_id),
+        )
+        .map((item) => item.task_id),
+    [exportableConversations, baseNewConvIds, conversations],
   );
   const unsupportedCount =
     inventory?.unsupported_conversation_paths?.length ??
@@ -325,13 +357,97 @@ export default function SendPage({
     setSupportId(null);
   }
 
-  async function handleCreate() {
+  function handleProgressUpdate(update: MigrationProgress) {
+    setExportProgress(update);
+    if (update.recent_items.length > 0) {
+      const additions: MigratedFileEntry[] = [...update.recent_items]
+        .reverse()
+        .map((path) => ({
+          id: nextEntryId.current++,
+          phase: update.phase,
+          path,
+        }));
+      setMigratedFiles((current) => [...additions, ...current].slice(0, 200));
+    }
+  }
+
+  async function handleLoadBasePackage() {
+    if (!inventory || busy) return;
+    setError(null);
+    setSupportId(null);
+    setExportProgress(null);
+    setMigratedFiles([]);
+    setBaseLoadState("picking");
+    onOperationStart();
+    try {
+      const loaded = await loadExistingPackageForUpdate((update) => {
+        setBaseLoadState("running");
+        handleProgressUpdate(update);
+      });
+      if (!loaded) return;
+      setBasePackage(loaded);
+      const exportableSet = new Set(
+        exportableConversations.map((c) => c.task_id),
+      );
+      setProjects(new Set(loaded.matched_project_ids));
+      setConversations(
+        new Set(
+          loaded.matched_conversation_ids.filter((id) => exportableSet.has(id)),
+        ),
+      );
+      setSkills(new Set(loaded.matched_skill_ids));
+      setPlugins(new Set(loaded.matched_plugin_ids));
+      setImages(new Set(loaded.matched_generated_image_ids));
+      setIncludeMcpConfig(loaded.include_mcp_config);
+      setIncludeBrainLogs(loaded.include_brain_logs);
+
+      const changedIds = new Set([
+        ...loaded.new_conversation_ids,
+        ...loaded.updated_conversation_ids,
+      ]);
+      const nextExpanded = new Set(expanded);
+      const workspaceIds = new Set(
+        inventory.projects
+          .filter((p) => !p.is_sidecar_only)
+          .map((p) => p.project_id),
+      );
+      for (const conv of inventory.conversations) {
+        if (!changedIds.has(conv.task_id)) continue;
+        if (conv.project_id && workspaceIds.has(conv.project_id)) {
+          nextExpanded.add(conv.project_id);
+        } else {
+          nextExpanded.add("unassociated");
+        }
+      }
+      setExpanded(nextExpanded);
+    } catch (caught) {
+      setSupportId(supportIdFromError(caught));
+      setError(errorMessage(caught));
+    } finally {
+      setBaseLoadState(null);
+      setExportProgress(null);
+      onOperationEnd();
+    }
+  }
+
+  function selectAllNewConversations() {
+    if (!inventory || unselectedNewConvIds.length === 0) return;
+    const next = new Set(conversations);
+    for (const id of unselectedNewConvIds) next.add(id);
+    setConversations(next);
+  }
+
+  async function handleCreate(updateInPlace = false) {
     if (!inventory || !canCreate) return;
     setError(null);
     setSupportId(null);
     setHistoryIssue(false);
     setFailedChat(null);
-    setExportStage("choosing");
+    setExportProgress(null);
+    setMigratedFiles([]);
+    const inPlace = Boolean(basePackage && updateInPlace);
+    setExportMode(basePackage ? "overlay" : "export");
+    setExportState(inPlace ? "running" : "choosing");
     onOperationStart();
     try {
       const created = await createPackage(
@@ -343,11 +459,21 @@ export default function SendPage({
           generated_image_ids: [...images],
           include_mcp_config: includeMcpConfig,
           include_brain_logs: includeBrainLogs,
+          ...(basePackage
+            ? {
+                base_selection_id: basePackage.base_selection_id,
+                update_in_place: inPlace,
+              }
+            : {}),
         },
-        setExportStage,
+        (update) => {
+          setExportState("running");
+          handleProgressUpdate(update);
+        },
       );
       if (created) {
         setReport(created);
+        setBasePackage(null);
       }
     } catch (caught) {
       setSupportId(supportIdFromError(caught));
@@ -401,7 +527,8 @@ export default function SendPage({
         setError(message);
       }
     } finally {
-      setExportStage(null);
+      setExportState(null);
+      setExportProgress(null);
       onOperationEnd();
     }
   }
@@ -436,18 +563,25 @@ export default function SendPage({
       skills: skills.size,
     },
   );
-  if (exportStage)
+  if (baseLoadState === "running")
     return (
-      <div className="page processing-page" aria-busy="true">
-        <LoaderCircle className="processing-icon spin" aria-hidden="true" />
-        <h1 ref={headingRef} tabIndex={-1}>
-          {t("正在创建迁移包")}
-        </h1>
-        <p role="status">
-          {t(exportStageLabels[exportStage])}
-        </p>
-        <p className="muted">{summary}</p>
-      </div>
+      <MigrationProgressView
+        mode="load_base"
+        headingRef={headingRef}
+        progress={exportProgress}
+        migratedFiles={migratedFiles}
+      />
+    );
+  if (exportState)
+    return (
+      <MigrationProgressView
+        mode={exportMode}
+        headingRef={headingRef}
+        progress={exportProgress}
+        migratedFiles={migratedFiles}
+        summary={summary}
+        choosing={exportState === "choosing"}
+      />
     );
   if (report)
     return (
@@ -464,10 +598,14 @@ export default function SendPage({
         <header className="page-header">
           <CheckCircle2 className="result-symbol" aria-hidden="true" />
           <h1 ref={headingRef} tabIndex={-1}>
-            {t("迁移包已创建")}
+            {t(report.parent_package_id ? "迁移包已叠加更新" : "迁移包已创建")}
           </h1>
           <p className="page-description">
-            {t("把这个文件带到新电脑，再用 ReHome 导入。")}
+            {t(
+              report.parent_package_id
+                ? "已将最新改动合并进单个迁移包，带走这一份文件即可。"
+                : "把这个文件带到新电脑，再用 ReHome 导入。",
+            )}
           </p>
         </header>
         <div className="package-file">
@@ -481,6 +619,18 @@ export default function SendPage({
             </small>
           </div>
         </div>
+        {report.parent_package_id && (
+          <p className="overlay-stats-note" role="status">
+            <Layers aria-hidden="true" />
+            {t(
+              "直接复用 {reused} 个未变更文件 · 新打包/更新 {updated} 个文件",
+              {
+                reused: report.reused_files ?? 0,
+                updated: report.updated_files ?? 0,
+              },
+            )}
+          </p>
+        )}
         <p className="privacy-note">
           {t("请保留迁移包，直到新电脑的旧对话确认能用。")}
         </p>
@@ -533,6 +683,114 @@ export default function SendPage({
       )}
       {step === "selection" ? (
         <>
+          {!basePackage ? (
+            <section className="overlay-banner" aria-label={t("叠加更新已有迁移包")}>
+              <div className="overlay-banner-copy">
+                <RefreshCw aria-hidden="true" />
+                <span>
+                  <strong>{t("已有刚导出的迁移包？可直接叠加同步最新改动")}</strong>
+                  <small>
+                    {t(
+                      "选择已有 .rehome 包，自动恢复上次勾选并标出新增或有新消息的对话，未变文件直接复用无需重复导出。",
+                    )}
+                  </small>
+                </span>
+              </div>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={!inventory || busy}
+                onClick={() => void handleLoadBasePackage()}
+              >
+                {baseLoadState === "picking" ? (
+                  <LoaderCircle className="spin" aria-hidden="true" />
+                ) : (
+                  <Layers aria-hidden="true" />
+                )}
+                {t(baseLoadState === "picking" ? "正在读取已有迁移包…" : "叠加更新已有迁移包")}
+              </button>
+            </section>
+          ) : (
+            <section
+              className="overlay-banner overlay-banner-active"
+              aria-label={t("叠加更新模式")}
+            >
+              <div className="overlay-banner-top">
+                <span className="overlay-banner-title">
+                  <Layers aria-hidden="true" />
+                  {t("叠加更新模式")} ·{" "}
+                  <code>{basePackage.package_path.split(/[\\/]/).pop()}</code>
+                </span>
+                <button
+                  type="button"
+                  className="icon-text-button"
+                  onClick={() => setBasePackage(null)}
+                >
+                  {t("退出叠加模式")}
+                </button>
+              </div>
+              <div className="overlay-banner-chips">
+                <span className="overlay-chip">
+                  {t("上次导出：{projects} 个项目 · {conversations} 个对话", {
+                    projects: basePackage.previous_counts.projects,
+                    conversations: basePackage.previous_counts.conversations,
+                  })}
+                </span>
+                {basePackage.new_conversation_ids.length > 0 && (
+                  <span className="overlay-chip overlay-chip-new">
+                    {t("检测到 {count} 条新增对话", {
+                      count: basePackage.new_conversation_ids.length,
+                    })}
+                  </span>
+                )}
+                {basePackage.updated_conversation_ids.length > 0 && (
+                  <span className="overlay-chip overlay-chip-updated">
+                    {t("{count} 条对话有新消息", {
+                      count: basePackage.updated_conversation_ids.length,
+                    })}
+                  </span>
+                )}
+                {basePackage.new_conversation_ids.length === 0 &&
+                  basePackage.updated_conversation_ids.length === 0 && (
+                    <span className="overlay-chip">
+                      {t("未检测到新增对话，将自动同步最新代码与文件改动")}
+                    </span>
+                  )}
+              </div>
+              {(unselectedNewConvIds.length > 0 ||
+                basePackage.missing_projects_count +
+                  basePackage.missing_conversations_count >
+                  0) && (
+                <div className="overlay-banner-actions">
+                  {unselectedNewConvIds.length > 0 && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={selectAllNewConversations}
+                    >
+                      {t("一键勾选新增对话 (+{count})", {
+                        count: unselectedNewConvIds.length,
+                      })}
+                    </button>
+                  )}
+                  {basePackage.missing_projects_count +
+                    basePackage.missing_conversations_count >
+                    0 && (
+                    <small className="muted">
+                      {t(
+                        "原包中有 {count} 个项目/对话在本机已不存在，本次不会包含",
+                        {
+                          count:
+                            basePackage.missing_projects_count +
+                            basePackage.missing_conversations_count,
+                        },
+                      )}
+                    </small>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
           <div className="selection-toolbar">
             <label className="search-field">
               <input
@@ -574,6 +832,9 @@ export default function SendPage({
                   projectSelected={projects.has(project.project_id)}
                   expanded={expanded.has(project.project_id) || Boolean(query)}
                   selectedConversations={conversations}
+                  newConvIds={basePackage ? baseNewConvIds : undefined}
+                  updatedConvIds={basePackage ? baseUpdatedConvIds : undefined}
+                  matchedConvIds={basePackage ? baseMatchedConvIds : undefined}
                   onToggleProject={() =>
                     toggleProject(project.project_id, project.conversations)
                   }
@@ -614,6 +875,9 @@ export default function SendPage({
                   projectSelected={false}
                   expanded={expanded.has("unassociated") || Boolean(query)}
                   selectedConversations={conversations}
+                  newConvIds={basePackage ? baseNewConvIds : undefined}
+                  updatedConvIds={basePackage ? baseUpdatedConvIds : undefined}
+                  matchedConvIds={basePackage ? baseMatchedConvIds : undefined}
                   onToggleExpanded={() =>
                     toggle(setExpanded, expanded, "unassociated")
                   }
@@ -704,6 +968,20 @@ export default function SendPage({
         </>
       ) : (
         <section className="export-review">
+          {basePackage && (
+            <>
+              <div className="summary-row">
+                <strong>{t("叠加目标迁移包")}</strong>
+                <code>{basePackage.package_path}</code>
+              </div>
+              <p className="privacy-note">
+                <Layers aria-hidden="true" />
+                {t(
+                  "未变更文件将直接复用原包数据，仅重新打包新增或改动内容；全程先验证临时包再原子替换，失败不损原包。",
+                )}
+              </p>
+            </>
+          )}
           {projectGroups
             .filter(
               (project) =>
@@ -875,15 +1153,43 @@ export default function SendPage({
             >
               {t("修改选择")}
             </button>
-            <button
-              className="command-button"
-              disabled={!canCreate}
-              aria-describedby={dependencyBlockReason ? "export-blocked-reason" : undefined}
-              onClick={() => void handleCreate()}
-            >
-              <PackagePlus aria-hidden="true" />
-              {t("选择保存位置并创建")}
-            </button>
+            {basePackage ? (
+              <>
+                <button
+                  className="secondary-button"
+                  disabled={!canCreate}
+                  aria-describedby={
+                    dependencyBlockReason ? "export-blocked-reason" : undefined
+                  }
+                  onClick={() => void handleCreate(false)}
+                >
+                  {t("另存为新迁移包")}
+                </button>
+                <button
+                  className="command-button"
+                  disabled={!canCreate}
+                  aria-describedby={
+                    dependencyBlockReason ? "export-blocked-reason" : undefined
+                  }
+                  onClick={() => void handleCreate(true)}
+                >
+                  <RefreshCw aria-hidden="true" />
+                  {t("直接叠加更新原迁移包")}
+                </button>
+              </>
+            ) : (
+              <button
+                className="command-button"
+                disabled={!canCreate}
+                aria-describedby={
+                  dependencyBlockReason ? "export-blocked-reason" : undefined
+                }
+                onClick={() => void handleCreate(false)}
+              >
+                <PackagePlus aria-hidden="true" />
+                {t("选择保存位置并创建")}
+              </button>
+            )}
           </div>
         )}
       </footer>
@@ -901,6 +1207,9 @@ interface ProjectChoiceProps {
   projectSelected: boolean;
   expanded: boolean;
   selectedConversations: Set<string>;
+  newConvIds?: Set<string>;
+  updatedConvIds?: Set<string>;
+  matchedConvIds?: Set<string>;
   onToggleProject?: () => void;
   onToggleExpanded: () => void;
   onToggleConversation: (id: string) => void;
@@ -917,6 +1226,9 @@ function ProjectChoice({
   projectSelected,
   expanded,
   selectedConversations,
+  newConvIds,
+  updatedConvIds,
+  matchedConvIds,
   onToggleProject,
   onToggleExpanded,
   onToggleConversation,
@@ -1036,6 +1348,22 @@ function ProjectChoice({
                       ? `${t("子 Agent")}${conversation.classification.depth ? ` · L${conversation.classification.depth}` : ""}`
                       : t("主对话")}
                   </span>
+                  {newConvIds?.has(conversation.task_id) && (
+                    <span className="conversation-badge badge-new">
+                      {t("新对话")}
+                    </span>
+                  )}
+                  {updatedConvIds?.has(conversation.task_id) && (
+                    <span className="conversation-badge badge-updated">
+                      {t("有新消息")}
+                    </span>
+                  )}
+                  {matchedConvIds?.has(conversation.task_id) &&
+                    !updatedConvIds?.has(conversation.task_id) && (
+                      <span className="conversation-badge badge-base">
+                        {t("已在原包")}
+                      </span>
+                    )}
                   {!isUnsupportedConversation(conversation, unsupportedPaths) && <span>
                     {t(
                       isSubagent(conversation)

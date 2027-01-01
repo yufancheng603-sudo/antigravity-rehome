@@ -13,7 +13,7 @@ use rusqlite::{backup::Backup, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -120,6 +120,8 @@ pub(crate) struct PreparedTransaction {
     pub journal: TransactionJournal,
     pub journal_path: PathBuf,
     applied_checkpoints: PathBuf,
+    checkpoints_pinned: PinnedParent,
+    target_index: HashMap<PathBuf, usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -269,7 +271,7 @@ pub(crate) fn prepare_transaction(
             if operations[index].backup_kind == BackupKind::Absent {
                 return Err(restore_failed("SQLite sidecar exists without its database"));
             }
-            let applied_state = inspect_applied_state(&operations[index])?;
+            let applied_state = inspect_applied_state(&operations[index], None)?;
             operations[index].applied_hash = match &applied_state {
                 AppliedState::File { hash, .. } => Some(hash.clone()),
                 AppliedState::Absent => None,
@@ -314,10 +316,24 @@ pub(crate) fn prepare_transaction(
     };
     let journal_path = transactions.join(format!("{transaction_id}.json"));
     write_journal(&journal_path, &journal)?;
+    validate_directory_entry(&applied_checkpoints)?;
+    let checkpoints_pinned = PinnedParent::open(&applied_checkpoints).map_err(|error| {
+        restore_failed(format!(
+            "could not pin applied checkpoint directory: {error}"
+        ))
+    })?;
+    let target_index: HashMap<PathBuf, usize> = journal
+        .operations
+        .iter()
+        .enumerate()
+        .map(|(idx, op)| (op.target.clone(), idx))
+        .collect();
     Ok(PreparedTransaction {
         journal,
         journal_path,
         applied_checkpoints,
+        checkpoints_pinned,
+        target_index,
     })
 }
 
@@ -329,6 +345,9 @@ pub(crate) fn update_status(
     prepared: &mut PreparedTransaction,
     status: RecoveryStatus,
 ) -> Result<(), RehomeError> {
+    if matches!(status, RecoveryStatus::Verifying | RecoveryStatus::Committed) {
+        let _ = prepared.checkpoints_pinned.sync();
+    }
     prepared.journal.status = status;
     write_journal(&prepared.journal_path, &prepared.journal)
 }
@@ -337,11 +356,18 @@ pub(crate) fn record_applied_mutation(
     prepared: &mut PreparedTransaction,
     target: &Path,
 ) -> Result<(), RehomeError> {
+    record_applied_mutation_with_hash(prepared, target, None)
+}
+
+pub(crate) fn record_applied_mutation_with_hash(
+    prepared: &mut PreparedTransaction,
+    target: &Path,
+    known_hash: Option<String>,
+) -> Result<(), RehomeError> {
     let index = prepared
-        .journal
-        .operations
-        .iter()
-        .position(|operation| operation.target == target)
+        .target_index
+        .get(target)
+        .copied()
         .ok_or_else(|| restore_failed("mutated target is missing from the transaction journal"))?;
     let sidecar_prefix = sqlite_sidecar_prefix(&prepared.journal.operations[index].package_source);
     let mut indices = vec![index];
@@ -356,14 +382,15 @@ pub(crate) fn record_applied_mutation(
                 .map(|(index, _)| index),
         );
     }
-    for &index in &indices {
-        let operation = &prepared.journal.operations[index];
-        let applied_state = inspect_applied_state(operation)?;
-        prepared.journal.operations[index].applied_hash = match &applied_state {
+    for (pos, &op_idx) in indices.iter().enumerate() {
+        let operation = &prepared.journal.operations[op_idx];
+        let precomputed = if pos == 0 { known_hash.as_deref() } else { None };
+        let applied_state = inspect_applied_state(operation, precomputed)?;
+        prepared.journal.operations[op_idx].applied_hash = match &applied_state {
             AppliedState::File { hash, .. } => Some(hash.clone()),
             AppliedState::Absent => None,
         };
-        prepared.journal.operations[index].applied_state = Some(applied_state);
+        prepared.journal.operations[op_idx].applied_state = Some(applied_state);
     }
     if let Some(prefix) = sidecar_prefix.as_deref() {
         let database_hash = prepared.journal.operations[index].applied_hash.clone();
@@ -373,14 +400,20 @@ pub(crate) fn record_applied_mutation(
             }
         }
     }
-    for index in indices {
-        write_applied_checkpoint(&prepared.applied_checkpoints, &prepared.journal, index)?;
+    for op_idx in indices {
+        write_applied_checkpoint(
+            &prepared.checkpoints_pinned,
+            &prepared.applied_checkpoints,
+            &prepared.journal,
+            op_idx,
+        )?;
     }
     Ok(())
 }
 
 fn write_applied_checkpoint(
-    directory: &Path,
+    pinned: &PinnedParent,
+    _directory: &Path,
     journal: &TransactionJournal,
     operation_index: usize,
 ) -> Result<(), RehomeError> {
@@ -408,19 +441,10 @@ fn write_applied_checkpoint(
             "applied checkpoint exceeds the safety limit",
         ));
     }
-    validate_directory_entry(directory)?;
-    let pinned = PinnedParent::open(directory).map_err(|error| {
-        restore_failed(format!(
-            "could not pin applied checkpoint directory: {error}"
-        ))
-    })?;
     let name = format!("{operation_index:08}.json");
     pinned
-        .replace_bytes(std::ffi::OsStr::new(&name), &bytes)
-        .map_err(|error| restore_failed(format!("could not write applied checkpoint: {error}")))?;
-    pinned
-        .sync()
-        .map_err(|error| restore_failed(format!("could not sync applied checkpoint: {error}")))
+        .replace_bytes_fast(std::ffi::OsStr::new(&name), &bytes)
+        .map_err(|error| restore_failed(format!("could not write applied checkpoint: {error}")))
 }
 
 pub(crate) fn ensure_applied_states(prepared: &PreparedTransaction) -> Result<(), RehomeError> {
@@ -437,7 +461,10 @@ pub(crate) fn ensure_applied_states(prepared: &PreparedTransaction) -> Result<()
     Ok(())
 }
 
-fn inspect_applied_state(operation: &BackupOperation) -> Result<AppliedState, RehomeError> {
+fn inspect_applied_state(
+    operation: &BackupOperation,
+    known_hash: Option<&str>,
+) -> Result<AppliedState, RehomeError> {
     match fs::symlink_metadata(&operation.target) {
         Ok(metadata) if metadata_is_link_or_reparse(&metadata) || !metadata.is_file() => {
             Err(restore_failed(format!(
@@ -446,7 +473,10 @@ fn inspect_applied_state(operation: &BackupOperation) -> Result<AppliedState, Re
             )))
         }
         Ok(_) => {
-            let hash = hash_file(&operation.target)?;
+            let hash = match known_hash {
+                Some(h) => h.to_owned(),
+                None => hash_file(&operation.target)?,
+            };
             Ok(AppliedState::File {
                 hash,
                 identity: file_identity(&operation.target)?,
@@ -941,10 +971,13 @@ fn backup_sqlite_database(
         let mut snapshot = Connection::open(temporary.path()).map_err(|error| {
             restore_failed(format!("could not open SQLite backup destination: {error}"))
         })?;
+        let _ = snapshot.execute_batch(
+            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA locking_mode = EXCLUSIVE;",
+        );
         let backup = Backup::new(&source, &mut snapshot)
             .map_err(|error| restore_failed(format!("could not start SQLite backup: {error}")))?;
         backup
-            .run_to_completion(128, Duration::from_millis(1), None)
+            .run_to_completion(4096, Duration::ZERO, None)
             .map_err(|error| {
                 restore_failed(format!("could not complete SQLite backup: {error}"))
             })?;
@@ -1045,12 +1078,26 @@ fn rollback_loaded(
         return Err(error);
     }
     journal.status = RecoveryStatus::RollingBack;
+    let indices = rollback_order(journal);
+    // Pre-assign quarantine ownership for all file operations in ONE durable journal write
+    // before mutating any target on disk (keeps full crash-recovery safety without O(N) fsyncs!).
+    for &index in &indices {
+        let op = &mut journal.operations[index];
+        if op.rollback_progress == RollbackProgress::Pending
+            && matches!(op.applied_state, Some(AppliedState::File { .. }))
+            && op.rollback_quarantine.is_none()
+        {
+            op.rollback_quarantine = Some(rollback_quarantine_name(journal.transaction_id, index));
+        }
+    }
     write_journal(journal_path, journal)?;
 
     let result = (|| {
-        let indices = rollback_order(journal);
-        for index in indices {
-            rollback_operation(journal_path, journal, index)?;
+        for (step_num, &index) in indices.iter().enumerate() {
+            rollback_operation(journal_path, journal, index, true)?;
+            if (step_num + 1) % 256 == 0 {
+                write_journal(journal_path, journal)?;
+            }
         }
         verify_original_state(journal)?;
         Ok(journal
@@ -1083,6 +1130,7 @@ fn rollback_operation(
     journal_path: &Path,
     journal: &mut TransactionJournal,
     index: usize,
+    defer_journal_flush: bool,
 ) -> Result<(), RehomeError> {
     let operation = journal.operations[index].clone();
     if operation.rollback_progress == RollbackProgress::OriginalRestored {
@@ -1096,6 +1144,7 @@ fn rollback_operation(
             journal,
             index,
             RollbackProgress::OriginalRestored,
+            defer_journal_flush,
         );
     }
 
@@ -1111,6 +1160,7 @@ fn rollback_operation(
                     journal,
                     index,
                     RollbackProgress::TargetRemoved,
+                    defer_journal_flush,
                 )?;
             }
             Some(AppliedState::File { .. }) => {
@@ -1121,6 +1171,7 @@ fn rollback_operation(
                     journal,
                     index,
                     RollbackProgress::TargetQuarantined,
+                    defer_journal_flush,
                 )?;
             }
             None => unreachable!(),
@@ -1136,6 +1187,7 @@ fn rollback_operation(
                 journal,
                 index,
                 RollbackProgress::QuarantineVerified,
+                defer_journal_flush,
             )?;
         } else {
             restore_unrecognized_quarantine(journal_path, journal, index, &quarantine)?;
@@ -1157,6 +1209,7 @@ fn rollback_operation(
                 journal,
                 index,
                 RollbackProgress::TargetQuarantined,
+                false,
             )?;
             restore_unrecognized_quarantine(journal_path, journal, index, &quarantine)?;
             return Err(rollback_failed(format!(
@@ -1172,6 +1225,7 @@ fn rollback_operation(
             journal,
             index,
             RollbackProgress::TargetRemoved,
+            defer_journal_flush,
         )?;
     }
 
@@ -1188,6 +1242,7 @@ fn rollback_operation(
         journal,
         index,
         RollbackProgress::OriginalRestored,
+        defer_journal_flush,
     )
 }
 
@@ -1196,9 +1251,14 @@ fn record_rollback_progress(
     journal: &mut TransactionJournal,
     index: usize,
     progress: RollbackProgress,
+    defer_flush: bool,
 ) -> Result<(), RehomeError> {
     journal.operations[index].rollback_progress = progress;
-    write_journal(journal_path, journal)
+    if defer_flush {
+        Ok(())
+    } else {
+        write_journal(journal_path, journal)
+    }
 }
 
 fn ensure_rollback_quarantine(
@@ -1517,7 +1577,7 @@ fn restore_unrecognized_quarantine(
     index: usize,
     quarantine: &str,
 ) -> Result<(), RehomeError> {
-    record_rollback_progress(journal_path, journal, index, RollbackProgress::Pending)?;
+    record_rollback_progress(journal_path, journal, index, RollbackProgress::Pending, false)?;
     let operation = &journal.operations[index];
     let parent = operation
         .target
@@ -2014,7 +2074,7 @@ fn write_journal(path: &Path, journal: &TransactionJournal) -> Result<(), Rehome
         .map_err(|error| restore_failed(format!("could not create journal directory: {error}")))?;
     validate_directory_entry(parent)?;
     let mut bytes = Vec::new();
-    serde_json::to_writer_pretty(&mut bytes, journal).map_err(|error| {
+    serde_json::to_writer(&mut bytes, journal).map_err(|error| {
         restore_failed(format!("could not encode transaction journal: {error}"))
     })?;
     bytes.push(b'\n');

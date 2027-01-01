@@ -5,6 +5,8 @@ import type {
   CreatePackageReport,
   CreatePackageRequest,
   FileConflictResolution,
+  LoadedBasePackage,
+  MigrationProgress,
   PackagePreview,
   RegistrationStatus,
   RestoreOptions,
@@ -62,13 +64,22 @@ export function discoverAntigravity(): Promise<AntigravityInventory> {
   return invoke("discover_antigravity");
 }
 
-export type ExportStage = "preparing" | "staging" | "writing" | "verifying";
+export async function loadExistingPackageForUpdate(
+  onProgress?: (progress: MigrationProgress) => void,
+): Promise<LoadedBasePackage | null> {
+  const progress = new Channel<MigrationProgress>(onProgress ?? (() => {}));
+  try {
+    return await invoke("load_existing_package_for_update", { progress });
+  } finally {
+    progress.onmessage = () => {};
+  }
+}
 
 export async function createPackage(
   selection: CreatePackageRequest,
-  onStage: (stage: ExportStage) => void,
+  onProgress: (progress: MigrationProgress) => void,
 ): Promise<CreatePackageReport | null> {
-  const progress = new Channel<ExportStage>(onStage);
+  const progress = new Channel<MigrationProgress>(onProgress);
   try {
     return await invoke("create_package", { selection, progress });
   } finally {
@@ -116,11 +127,20 @@ export async function buildRestorePlan(
   return response.plan;
 }
 
-export function applyRestore(
+export async function applyRestore(
   planId: string,
   options: RestoreOptions,
+  onProgress?: (progress: MigrationProgress) => void,
 ): Promise<RestoreReport> {
-  return invoke("apply_restore", { selection: { plan_id: planId, ...options } });
+  const progress = new Channel<MigrationProgress>(onProgress ?? (() => {}));
+  try {
+    return await invoke("apply_restore", {
+      selection: { plan_id: planId, ...options },
+      progress,
+    });
+  } finally {
+    progress.onmessage = () => {};
+  }
 }
 
 export function listTransactions(): Promise<TransactionHistory> {

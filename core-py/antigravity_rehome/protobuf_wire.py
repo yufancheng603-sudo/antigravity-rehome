@@ -7,6 +7,7 @@ opaque binary `wire_type=2` blobs (e.g. `trajectory_metadata_blob.f15`) from cor
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from typing import Optional
 
 from .models import RehomeError
@@ -14,6 +15,11 @@ from .paths import PathRewriter
 
 MAX_FIELD_NUM = 536_870_911  # 2^29 - 1
 MAX_DEPTH = 32
+ARH2_MEDIA_REF_PREFIX = b"ARH2REF!"
+ARH2_MEDIA_REF_LEN = 40
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_IEND_TAIL = b"IEND\xaeB`\x82"
+MIN_EXTERNALIZE_MEDIA_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -200,6 +206,138 @@ def rewrite_proto_bytes(buf: bytes, rewriter: PathRewriter) -> tuple[bytes, bool
     if not buf or rewriter.is_noop or not rewriter.may_match_bytes(buf):
         return buf, False
     return _rewrite_message(buf, rewriter, 0)
+
+
+def _is_complete_png(buf: bytes) -> bool:
+    if len(buf) < MIN_EXTERNALIZE_MEDIA_BYTES or not buf.startswith(PNG_MAGIC) or not buf.endswith(PNG_IEND_TAIL):
+        return False
+    pos = 8
+    n = len(buf)
+    while pos + 12 <= n:
+        ln = int.from_bytes(buf[pos : pos + 4], "big")
+        ctype = buf[pos + 4 : pos + 8]
+        nxt = pos + 12 + ln
+        if nxt > n:
+            return False
+        pos = nxt
+        if ctype == b"IEND":
+            return pos == n
+    return False
+
+
+def _is_complete_jpeg(buf: bytes) -> bool:
+    return (
+        len(buf) >= MIN_EXTERNALIZE_MEDIA_BYTES
+        and buf.startswith(b"\xff\xd8\xff")
+        and buf.endswith(b"\xff\xd9")
+    )
+
+
+def _is_complete_pdf(buf: bytes) -> bool:
+    return len(buf) >= MIN_EXTERNALIZE_MEDIA_BYTES and buf.startswith(b"%PDF-")
+
+
+def _may_contain_media(buf: bytes) -> bool:
+    return PNG_MAGIC in buf or b"\xff\xd8\xff" in buf or b"%PDF-" in buf
+
+
+def _extract_media_rec(
+    buf: bytes,
+    out_media: dict[str, tuple[str, bytes]],
+    depth: int,
+) -> tuple[bytes, bool]:
+    if depth > MAX_DEPTH or len(buf) < MIN_EXTERNALIZE_MEDIA_BYTES or not _may_contain_media(buf):
+        return buf, False
+    fields = parse_wire_fields(buf)
+    if not fields:
+        return buf, False
+    changed = False
+    new_fields: list[WireField] = []
+    for f in fields:
+        if f.wire_type != 2 or len(f.raw_value) < MIN_EXTERNALIZE_MEDIA_BYTES:
+            new_fields.append(f)
+            continue
+        ext: Optional[str] = None
+        if _is_complete_png(f.raw_value):
+            ext = "png"
+        elif _is_complete_jpeg(f.raw_value):
+            ext = "jpg"
+        elif _is_complete_pdf(f.raw_value):
+            ext = "pdf"
+        if ext is not None:
+            digest = hashlib.sha256(f.raw_value).digest()
+            sha_hex = digest.hex()
+            if sha_hex not in out_media:
+                out_media[sha_hex] = (ext, f.raw_value)
+            new_fields.append(WireField(f.field_num, 2, ARH2_MEDIA_REF_PREFIX + digest))
+            changed = True
+            continue
+        if _may_contain_media(f.raw_value):
+            sub_out, sub_changed = _extract_media_rec(f.raw_value, out_media, depth + 1)
+            if sub_changed:
+                new_fields.append(WireField(f.field_num, 2, sub_out))
+                changed = True
+                continue
+        new_fields.append(f)
+    if not changed:
+        return buf, False
+    encoded = encode_wire_fields(new_fields)
+    reparsed = parse_wire_fields(encoded)
+    if reparsed is None or len(reparsed) != len(fields):
+        return buf, False
+    return encoded, True
+
+
+def extract_proto_media(buf: bytes, out_media: dict[str, tuple[str, bytes]]) -> tuple[bytes, bool]:
+    """Losslessly externalize exact standalone wire_type=2 PNG/JPEG fields into ARH2REF! pointers."""
+    return _extract_media_rec(buf, out_media, 0)
+
+
+def _inline_media_rec(
+    buf: bytes,
+    media_lookup: dict[str, bytes],
+    depth: int,
+) -> tuple[bytes, bool]:
+    if depth > MAX_DEPTH or len(buf) < ARH2_MEDIA_REF_LEN or ARH2_MEDIA_REF_PREFIX not in buf:
+        return buf, False
+    fields = parse_wire_fields(buf)
+    if not fields:
+        return buf, False
+    changed = False
+    new_fields: list[WireField] = []
+    for f in fields:
+        if f.wire_type != 2 or len(f.raw_value) < ARH2_MEDIA_REF_LEN:
+            new_fields.append(f)
+            continue
+        if len(f.raw_value) == ARH2_MEDIA_REF_LEN and f.raw_value.startswith(ARH2_MEDIA_REF_PREFIX):
+            sha_hex = f.raw_value[8:40].hex()
+            media = media_lookup.get(sha_hex)
+            if media is None:
+                raise RehomeError("restore_failed", f"missing externalized media CAS blob {sha_hex}")
+            new_fields.append(WireField(f.field_num, 2, media))
+            changed = True
+            continue
+        if ARH2_MEDIA_REF_PREFIX in f.raw_value:
+            sub_out, sub_changed = _inline_media_rec(f.raw_value, media_lookup, depth + 1)
+            if sub_changed:
+                new_fields.append(WireField(f.field_num, 2, sub_out))
+                changed = True
+                continue
+        new_fields.append(f)
+    if not changed:
+        return buf, False
+    encoded = encode_wire_fields(new_fields)
+    reparsed = parse_wire_fields(encoded)
+    if reparsed is None or len(reparsed) != len(fields):
+        raise RehomeError("restore_failed", "protobuf media re-inlining failed verification")
+    return encoded, True
+
+
+def inline_proto_media(buf: bytes, media_lookup: dict[str, bytes]) -> tuple[bytes, bool]:
+    """Re-inline ARH2REF! pointers back into valid Protobuf wire_type=2 media fields."""
+    if not media_lookup or len(buf) < ARH2_MEDIA_REF_LEN or ARH2_MEDIA_REF_PREFIX not in buf:
+        return buf, False
+    return _inline_media_rec(buf, media_lookup, 0)
 
 
 # ---------------------------------------------------------------------------

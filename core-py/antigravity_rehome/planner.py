@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import uuid
-import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Optional
 
@@ -20,24 +19,17 @@ from .models import (
     RestorePlan,
     SourceOs,
 )
-from .package import inspect_package, sha256_file
+from .package import inspect_package_metadata_fast, sha256_file
 from .paths import allocate_project_dir_names, canonical_path_key, current_source_os, join_target_path, uri_to_local_path
+from .v2_archive import UnifiedPackageReader
 
 # Entries handled specially by the metadata/SQLite/Protobuf bridge rather than raw byte copy.
 METADATA_PREFIX = "antigravity/metadata/"
 
 
 def _read_checksum_map(package_path: str) -> dict[str, tuple[str, int]]:
-    out: dict[str, tuple[str, int]] = {}
-    with zipfile.ZipFile(package_path, "r") as zf:
-        raw = zf.read("checksums.sha256").decode("utf-8")
-        for line in raw.splitlines():
-            if not line.strip():
-                continue
-            digest, entry = line.split("  ", 1)
-            info = zf.getinfo(entry)
-            out[entry] = (digest.lower(), info.file_size)
-    return out
+    with UnifiedPackageReader(package_path) as reader:
+        return reader.entry_metadata_map()
 
 
 def _classify_target_file(
@@ -103,7 +95,7 @@ def build_restore_plan(
     target_os: Optional[SourceOs] = None,
     conflict_resolution: Optional[FileConflictResolution] = None,
 ) -> RestorePlan:
-    verified = inspect_package(package_preview.package_path)
+    verified = inspect_package_metadata_fast(package_preview.package_path)
     if not verified.checksum_valid:
         raise RehomeError("package_invalid", "package checksum verification failed")
     if verified.forbidden_files_total > 0:

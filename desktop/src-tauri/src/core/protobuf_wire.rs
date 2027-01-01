@@ -4,7 +4,14 @@ use crate::core::{
     error::{ErrorCode, RehomeError},
     paths::PathRewriter,
 };
-use std::collections::{BTreeMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub const ARH2_MEDIA_REF_PREFIX: &[u8; 8] = b"ARH2REF!";
+pub const ARH2_MEDIA_REF_LEN: usize = 40;
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const PNG_IEND_TAIL: &[u8; 8] = b"IEND\xaeB`\x82";
+const MIN_EXTERNALIZE_MEDIA_BYTES: usize = 4096;
 
 const MAX_FIELD_NUM: u64 = 536_870_911;
 const MAX_DEPTH: usize = 32;
@@ -237,6 +244,255 @@ pub fn rewrite_proto_bytes(
         return Ok((buf.to_vec(), false));
     }
     rewrite_message(buf, rewriter, 0)
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    let limit = haystack.len() - needle.len();
+    while i <= limit {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_complete_png(buf: &[u8]) -> bool {
+    if buf.len() < MIN_EXTERNALIZE_MEDIA_BYTES
+        || !buf.starts_with(PNG_MAGIC)
+        || !buf.ends_with(PNG_IEND_TAIL)
+    {
+        return false;
+    }
+    let mut pos = 8_usize;
+    while pos + 12 <= buf.len() {
+        let len = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        let ctype = &buf[pos + 4..pos + 8];
+        let Some(next) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else {
+            return false;
+        };
+        if next > buf.len() {
+            return false;
+        }
+        pos = next;
+        if ctype == b"IEND" {
+            return pos == buf.len();
+        }
+    }
+    false
+}
+
+fn is_complete_jpeg(buf: &[u8]) -> bool {
+    buf.len() >= MIN_EXTERNALIZE_MEDIA_BYTES
+        && buf.len() >= 4
+        && buf[0] == 0xFF
+        && buf[1] == 0xD8
+        && buf[2] == 0xFF
+        && buf[buf.len() - 2] == 0xFF
+        && buf[buf.len() - 1] == 0xD9
+}
+
+fn is_complete_pdf(buf: &[u8]) -> bool {
+    buf.len() >= MIN_EXTERNALIZE_MEDIA_BYTES && buf.starts_with(b"%PDF-")
+}
+
+fn may_contain_externalizable_media(buf: &[u8]) -> bool {
+    contains_subslice(buf, PNG_MAGIC)
+        || contains_subslice(buf, b"\xFF\xD8\xFF")
+        || contains_subslice(buf, b"%PDF-")
+}
+
+fn extract_media_recursive(
+    buf: &[u8],
+    out_media: &mut HashMap<String, (&'static str, Vec<u8>)>,
+    depth: usize,
+) -> (Vec<u8>, bool) {
+    if depth > MAX_DEPTH
+        || buf.len() < MIN_EXTERNALIZE_MEDIA_BYTES
+        || !may_contain_externalizable_media(buf)
+    {
+        return (buf.to_vec(), false);
+    }
+    let Some(fields) = parse_wire_fields(buf) else {
+        return (buf.to_vec(), false);
+    };
+    if fields.is_empty() {
+        return (buf.to_vec(), false);
+    }
+
+    let mut changed = false;
+    let mut new_fields = Vec::with_capacity(fields.len());
+
+    for field in &fields {
+        if field.wire_type != 2 || field.raw_value.len() < MIN_EXTERNALIZE_MEDIA_BYTES {
+            new_fields.push(field.clone());
+            continue;
+        }
+        let ext = if is_complete_png(&field.raw_value) {
+            Some("png")
+        } else if is_complete_jpeg(&field.raw_value) {
+            Some("jpg")
+        } else if is_complete_pdf(&field.raw_value) {
+            Some("pdf")
+        } else {
+            None
+        };
+        if let Some(ext) = ext {
+            let digest: [u8; 32] = Sha256::digest(&field.raw_value).into();
+            let mut sha_hex = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write;
+                let _ = write!(&mut sha_hex, "{b:02x}");
+            }
+            out_media
+                .entry(sha_hex)
+                .or_insert_with(|| (ext, field.raw_value.clone()));
+            let mut marker = Vec::with_capacity(ARH2_MEDIA_REF_LEN);
+            marker.extend_from_slice(ARH2_MEDIA_REF_PREFIX);
+            marker.extend_from_slice(&digest);
+            new_fields.push(WireField {
+                field_num: field.field_num,
+                wire_type: 2,
+                raw_value: marker,
+            });
+            changed = true;
+            continue;
+        }
+        if may_contain_externalizable_media(&field.raw_value) {
+            let (sub_out, sub_changed) =
+                extract_media_recursive(&field.raw_value, out_media, depth + 1);
+            if sub_changed {
+                new_fields.push(WireField {
+                    field_num: field.field_num,
+                    wire_type: 2,
+                    raw_value: sub_out,
+                });
+                changed = true;
+                continue;
+            }
+        }
+        new_fields.push(field.clone());
+    }
+
+    if !changed {
+        return (buf.to_vec(), false);
+    }
+    let encoded = encode_wire_fields(&new_fields);
+    if parse_wire_fields(&encoded).is_none_or(|rp| rp.len() != fields.len()) {
+        return (buf.to_vec(), false);
+    }
+    (encoded, true)
+}
+
+/// Losslessly externalize exact standalone `wire_type=2` PNG/JPEG media fields inside a Protobuf
+/// blob into content-addressed `ARH2REF!` pointers (automatically recalculating varint lengths).
+pub fn extract_proto_media(
+    buf: &[u8],
+    out_media: &mut HashMap<String, (&'static str, Vec<u8>)>,
+) -> (Vec<u8>, bool) {
+    extract_media_recursive(buf, out_media, 0)
+}
+
+fn inline_media_recursive(
+    buf: &[u8],
+    media_lookup: &HashMap<String, Vec<u8>>,
+    depth: usize,
+) -> Result<(Vec<u8>, bool), RehomeError> {
+    if depth > MAX_DEPTH
+        || buf.len() < ARH2_MEDIA_REF_LEN
+        || !contains_subslice(buf, ARH2_MEDIA_REF_PREFIX)
+    {
+        return Ok((buf.to_vec(), false));
+    }
+    let Some(fields) = parse_wire_fields(buf) else {
+        return Ok((buf.to_vec(), false));
+    };
+    if fields.is_empty() {
+        return Ok((buf.to_vec(), false));
+    }
+
+    let mut changed = false;
+    let mut new_fields = Vec::with_capacity(fields.len());
+
+    for field in &fields {
+        if field.wire_type != 2 || field.raw_value.len() < ARH2_MEDIA_REF_LEN {
+            new_fields.push(field.clone());
+            continue;
+        }
+        if field.raw_value.len() == ARH2_MEDIA_REF_LEN
+            && field.raw_value.starts_with(ARH2_MEDIA_REF_PREFIX)
+        {
+            let mut sha_hex = String::with_capacity(64);
+            for &b in &field.raw_value[8..40] {
+                use std::fmt::Write;
+                let _ = write!(&mut sha_hex, "{b:02x}");
+            }
+            if let Some(media_bytes) = media_lookup.get(&sha_hex) {
+                new_fields.push(WireField {
+                    field_num: field.field_num,
+                    wire_type: 2,
+                    raw_value: media_bytes.clone(),
+                });
+                changed = true;
+                continue;
+            }
+            return Err(RehomeError::new(
+                ErrorCode::RestoreFailed,
+                format!("missing externalized media CAS blob {sha_hex}"),
+            ));
+        }
+        if contains_subslice(&field.raw_value, ARH2_MEDIA_REF_PREFIX) {
+            let (sub_out, sub_changed) =
+                inline_media_recursive(&field.raw_value, media_lookup, depth + 1)?;
+            if sub_changed {
+                new_fields.push(WireField {
+                    field_num: field.field_num,
+                    wire_type: 2,
+                    raw_value: sub_out,
+                });
+                changed = true;
+                continue;
+            }
+        }
+        new_fields.push(field.clone());
+    }
+
+    if !changed {
+        return Ok((buf.to_vec(), false));
+    }
+    let encoded = encode_wire_fields(&new_fields);
+    let reparsed = parse_wire_fields(&encoded).ok_or_else(|| {
+        RehomeError::new(
+            ErrorCode::RestoreFailed,
+            "protobuf media re-inlining failed structural verification",
+        )
+    })?;
+    if reparsed.len() != fields.len() {
+        return Err(RehomeError::new(
+            ErrorCode::RestoreFailed,
+            "protobuf media re-inlining altered wire field count",
+        ));
+    }
+    Ok((encoded, true))
+}
+
+/// Re-inline `ARH2REF!` pointers back into valid Protobuf `wire_type=2` media fields.
+pub fn inline_proto_media(
+    buf: &[u8],
+    media_lookup: &HashMap<String, Vec<u8>>,
+) -> Result<(Vec<u8>, bool), RehomeError> {
+    if media_lookup.is_empty()
+        || buf.len() < ARH2_MEDIA_REF_LEN
+        || !contains_subslice(buf, ARH2_MEDIA_REF_PREFIX)
+    {
+        return Ok((buf.to_vec(), false));
+    }
+    inline_media_recursive(buf, media_lookup, 0)
 }
 
 pub fn parse_agyhub_summaries(buf: &[u8]) -> Result<Vec<(String, Vec<u8>)>, RehomeError> {

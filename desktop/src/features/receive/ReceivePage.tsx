@@ -20,6 +20,9 @@ import {
 } from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import Modal from "../../components/Modal";
+import MigrationProgressView, {
+  type MigratedFileEntry,
+} from "../../components/MigrationProgressView";
 import StepBar from "../../components/StepBar";
 import SupportPanel from "../support/SupportPanel";
 import {
@@ -29,6 +32,7 @@ import {
   registrationIsComplete,
   type AntigravityInventory,
   type FileConflictResolution,
+  type MigrationProgress,
   type PackagePreview,
   type ProjectRegistration,
   type RegistrationStatus,
@@ -91,6 +95,10 @@ export default function ReceivePage({
   const [phase, setPhase] = useState<
     "idle" | "inspecting" | "selecting" | "planning" | "restoring"
   >("idle");
+  const [restoreProgress, setRestoreProgress] =
+    useState<MigrationProgress | null>(null);
+  const [migratedFiles, setMigratedFiles] = useState<MigratedFileEntry[]>([]);
+  const nextEntryId = useRef(1);
   const [error, setError] = useState<string | null>(null);
   const [supportId, setSupportId] = useState<string | null>(null);
   const [registrationStatuses, setRegistrationStatuses] = useState<
@@ -256,13 +264,33 @@ export default function ReceivePage({
       return;
     setError(null);
     setSupportId(null);
+    setRestoreProgress(null);
+    setMigratedFiles([]);
     setPhase("restoring");
     onOperationStart();
     try {
-      const restored = await applyRestore(plan.plan_id, {
-        antigravity_closed_confirmed: true,
-        register_projects: true,
-      });
+      const restored = await applyRestore(
+        plan.plan_id,
+        {
+          antigravity_closed_confirmed: true,
+          register_projects: true,
+        },
+        (update) => {
+          setRestoreProgress(update);
+          if (update.recent_items.length > 0) {
+            const additions: MigratedFileEntry[] = [...update.recent_items]
+              .reverse()
+              .map((path) => ({
+                id: nextEntryId.current++,
+                phase: update.phase,
+                path,
+              }));
+            setMigratedFiles((current) =>
+              [...additions, ...current].slice(0, 200),
+            );
+          }
+        },
+      );
       setReport(restored);
       setStep("result");
     } catch (caught) {
@@ -276,6 +304,7 @@ export default function ReceivePage({
       );
     } finally {
       setPhase("idle");
+      setRestoreProgress(null);
       onOperationEnd();
     }
   }
@@ -366,14 +395,12 @@ export default function ReceivePage({
   }
   if (phase === "restoring")
     return (
-      <div className="page processing-page" aria-busy="true">
-        <LoaderCircle className="processing-icon spin" aria-hidden="true" />
-        <h1 ref={headingRef} tabIndex={-1}>
-          {t("正在恢复你的工作")}
-        </h1>
-        <p role="status">{t("请保持 ReHome 打开，完成后再重启 Antigravity。")}</p>
-        <p className="muted">{t("内容较多时可能需要几分钟。")}</p>
-      </div>
+      <MigrationProgressView
+        mode="import"
+        headingRef={headingRef}
+        progress={restoreProgress}
+        migratedFiles={migratedFiles}
+      />
     );
   return (
     <div className="page receive-page">

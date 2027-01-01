@@ -8,6 +8,8 @@ pub mod package;
 pub mod paths;
 pub(crate) mod plan_store;
 pub mod planner;
+pub mod progress;
 pub mod protobuf_wire;
 pub mod restore;
 pub(crate) mod stable_fs;
+pub mod v2_archive;

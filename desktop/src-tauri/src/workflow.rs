@@ -4,18 +4,21 @@ use crate::core::{
     discovery::discover_antigravity as core_discover_antigravity,
     error::{ErrorCode, RehomeError},
     models::{
-        AntigravityInventory, ContentCounts, CreatePackageReport, CreatePackageRequest,
-        FileConflictResolution, PackagePreview, RecoveryStatus, RegistrationStatus, RestoreOptions,
-        RestorePlan, RestoreReport, RollbackReport, SourceOs, TargetInventory, TransactionHistory,
+        AntigravityInventory, BasePackageMatch, ContentCounts, CreatePackageReport,
+        CreatePackageRequest, FileConflictResolution, MigrationProgress, PackagePreview,
+        ProgressPhase, RecoveryStatus, RegistrationStatus, RestoreOptions, RestorePlan,
+        RestoreReport, RollbackReport, SourceOs, TargetInventory, TransactionHistory,
         TransactionSummary,
     },
     package::{
-        create_package_replacing_observed as core_create_package_replacing,
-        inspect_package as core_inspect_package, ExportStage,
+        create_and_verify_package_replacing_observed as core_create_and_verify_package,
+        inspect_package as core_inspect_package,
+        inspect_package_metadata_fast as core_inspect_package_metadata_fast,
+        match_base_package_observed as core_match_base_package_observed,
     },
     planner::build_restore_plan_with_conflict_resolution as core_build_restore_plan,
     restore::{
-        apply_restore_by_id_observed, list_transaction_history as core_list_transaction_history,
+        apply_restore_by_id_with_progress, list_transaction_history as core_list_transaction_history,
         rollback as core_rollback, transaction_summary as core_transaction_summary,
     },
 };
@@ -49,6 +52,17 @@ pub struct CreatePackageSelection {
     pub include_mcp_config: bool,
     #[serde(default)]
     pub include_brain_logs: bool,
+    #[serde(default)]
+    pub base_selection_id: Option<Uuid>,
+    #[serde(default)]
+    pub update_in_place: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LoadedBasePackage {
+    pub base_selection_id: Uuid,
+    #[serde(flatten)]
+    pub matched: BasePackageMatch,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -448,40 +462,146 @@ pub async fn discover_antigravity(
 }
 
 #[tauri::command]
-pub async fn create_package(
+pub async fn load_existing_package_for_update(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, WorkflowState>,
-    selection: CreatePackageSelection,
-    progress: Channel<ExportStage>,
-) -> Result<Option<CreatedPackage>, SupportFailure> {
+    progress: Channel<MigrationProgress>,
+) -> Result<Option<LoadedBasePackage>, SupportFailure> {
     let state = state.inner().clone();
     run_supported(Stage::Export, state.support.clone(), move |snapshot| {
         let Some(selected) = app
             .dialog()
             .file()
             .set_parent(&window)
-            .set_title("保存 ReHome 包")
-            .set_file_name("handoff.rehome")
+            .set_title("选择要叠加更新的 ReHome 包")
             .add_filter("ReHome 包", &["rehome"])
-            .blocking_save_file()
+            .blocking_pick_file()
         else {
             return Ok(None);
         };
-        let on_stage = |stage| {
-            let _ = progress.send(stage);
+        let path = canonical_existing_file(&selected_path(selected)?)?;
+        snapshot.package_path = Some(path.clone());
+        if !has_rehome_extension(&path) {
+            return Err(selection_failed(
+                ErrorCode::PackageInvalid,
+                "selected package must use the .rehome extension",
+            ));
+        }
+        let _ = progress.send(MigrationProgress {
+            phase: ProgressPhase::Scanning,
+            current_item: path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned),
+            completed_files: 0,
+            total_files: 0,
+            remaining_files: 0,
+            completed_bytes: 0,
+            total_bytes: 0,
+            percent: 0,
+            elapsed_ms: 0,
+            eta_seconds: None,
+            recent_items: Vec::new(),
+        });
+        let inventory = core_discover_antigravity(None)?;
+        snapshot.gemini_home = Some(inventory.gemini_home.clone());
+        snapshot.source_os = Some(inventory.source_os);
+        let matched = core_match_base_package_observed(&path, &inventory, |update| {
+            let _ = progress.send(update);
+        })?;
+        let base_selection_id =
+            state.grant_inspected_package(path, matched.archive_hash.clone())?;
+        Ok(Some(LoadedBasePackage {
+            base_selection_id,
+            matched,
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn create_package(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, WorkflowState>,
+    selection: CreatePackageSelection,
+    progress: Channel<MigrationProgress>,
+) -> Result<Option<CreatedPackage>, SupportFailure> {
+    let state = state.inner().clone();
+    run_supported(Stage::Export, state.support.clone(), move |snapshot| {
+        let base_grant = if let Some(base_id) = selection.base_selection_id {
+            Some(state.resolve_package(base_id)?)
+        } else {
+            None
         };
-        on_stage(ExportStage::Preparing);
-        let output_path = canonical_save_path(selected)?;
+
+        let output_path = if let Some(ref grant) = base_grant {
+            if selection.update_in_place {
+                grant.path.clone()
+            } else {
+                let default_name = grant
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| format!("{s}-updated.rehome"))
+                    .unwrap_or_else(|| "handoff-updated.rehome".to_owned());
+                let mut dialog = app
+                    .dialog()
+                    .file()
+                    .set_parent(&window)
+                    .set_title("另存为新版 ReHome 包")
+                    .set_file_name(default_name)
+                    .add_filter("ReHome 包", &["rehome"]);
+                if let Some(parent) = grant.path.parent() {
+                    dialog = dialog.set_directory(parent);
+                }
+                let Some(selected) = dialog.blocking_save_file() else {
+                    return Ok(None);
+                };
+                canonical_save_path(selected)?
+            }
+        } else {
+            let Some(selected) = app
+                .dialog()
+                .file()
+                .set_parent(&window)
+                .set_title("保存 ReHome 包")
+                .set_file_name("handoff.rehome")
+                .add_filter("ReHome 包", &["rehome"])
+                .blocking_save_file()
+            else {
+                return Ok(None);
+            };
+            canonical_save_path(selected)?
+        };
+
+        let _ = progress.send(MigrationProgress {
+            phase: ProgressPhase::Preparing,
+            current_item: None,
+            completed_files: 0,
+            total_files: 0,
+            remaining_files: 0,
+            completed_bytes: 0,
+            total_bytes: 0,
+            percent: 0,
+            elapsed_ms: 0,
+            eta_seconds: None,
+            recent_items: Vec::new(),
+        });
         snapshot.package_path = Some(output_path.clone());
         let inventory = core_discover_antigravity(None)?;
         snapshot.gemini_home = Some(inventory.gemini_home.clone());
         snapshot.source_os = Some(inventory.source_os);
-        let request = resolve_create_package_request(&inventory, selection, output_path)?;
-        // The native save dialog only returns an existing filename after the user confirms replace.
-        let report = core_create_package_replacing(request, on_stage)?;
-        on_stage(ExportStage::Verifying);
-        let preview = core_inspect_package(&report.package_path)?;
+        let mut request = resolve_create_package_request(&inventory, selection, output_path)?;
+        if let Some(grant) = base_grant {
+            request.base_package_path = Some(grant.path);
+        }
+        // The native save dialog only returns an existing filename after the user confirms replace,
+        // and in-place overlay updates atomically replace the verified base package after validating tmp.
+        let (report, preview) = core_create_and_verify_package(request, |update| {
+            let _ = progress.send(update);
+        })?;
         let canonical = canonical_existing_file(&report.package_path)?;
         let reveal_id = state.grant_inspected_package(canonical, preview.archive_hash.clone())?;
         Ok(Some(CreatedPackage {
@@ -549,7 +669,7 @@ pub async fn build_restore_plan(
                 // Capture the authorization before the slow read. The idle TTL
                 // limits starting a request, not completing one already in progress.
                 let selected_package = state.resolve_package(package_selection_id)?;
-                let package = core_inspect_package(&selected_package.path)?;
+                let package = core_inspect_package_metadata_fast(&selected_package.path, |_| {})?.preview;
                 support::capture_package(snapshot, &package);
                 selected_package.validate_archive(&package.archive_hash)?;
                 let inventory = core_discover_antigravity(None)?;
@@ -594,7 +714,7 @@ pub async fn build_restore_plan(
                 let selected_package = state.resolve_package(package_selection_id)?;
                 let selected_locations = state
                     .resolve_restore_locations(package_selection_id, destination_selection_id)?;
-                let package = core_inspect_package(&selected_package.path)?;
+                let package = core_inspect_package_metadata_fast(&selected_package.path, |_| {})?.preview;
                 support::capture_package(snapshot, &package);
                 selected_package.validate_archive(&package.archive_hash)?;
                 let inventory = core_discover_antigravity(None)?;
@@ -641,6 +761,7 @@ pub async fn build_restore_plan(
 pub async fn apply_restore(
     state: State<'_, WorkflowState>,
     selection: ApplyRestoreSelection,
+    progress: Channel<MigrationProgress>,
 ) -> Result<RestoreReport, SupportFailure> {
     let state = state.inner().clone();
     run_supported(Stage::Apply, state.support.clone(), move |snapshot| {
@@ -657,7 +778,20 @@ pub async fn apply_restore(
             claim.restore_available();
             return Err(err);
         }
-        let result = apply_restore_by_id_observed(
+        let _ = progress.send(MigrationProgress {
+            phase: ProgressPhase::Preparing,
+            current_item: None,
+            completed_files: 0,
+            total_files: 0,
+            remaining_files: 0,
+            completed_bytes: 0,
+            total_bytes: 0,
+            percent: 0,
+            elapsed_ms: 0,
+            eta_seconds: None,
+            recent_items: Vec::new(),
+        });
+        let result = apply_restore_by_id_with_progress(
             selection.plan_id,
             RestoreOptions {
                 antigravity_closed_confirmed: selection.antigravity_closed_confirmed,
@@ -667,6 +801,9 @@ pub async fn apply_restore(
             |id, status| {
                 snapshot.transaction_id = Some(id);
                 snapshot.transaction_status = Some(status);
+            },
+            |update| {
+                let _ = progress.send(update);
             },
         );
         if let Ok(report) = &result {
@@ -956,6 +1093,7 @@ pub(crate) fn resolve_create_package_request(
         )?,
         include_mcp_config: selection.include_mcp_config,
         include_brain_logs: selection.include_brain_logs,
+        base_package_path: None,
     })
 }
 

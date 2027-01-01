@@ -21,11 +21,22 @@ fn check_sqlite_ok(path: &Path) -> Result<bool, io::Error> {
     if !path.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "missing"));
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags)
+    let normalized = path
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    let encoded = normalized.replace('%', "%25").replace('#', "%23").replace('?', "%3F");
+    let uri = if encoded.starts_with('/') {
+        format!("file:{encoded}?mode=ro&immutable=1")
+    } else {
+        format!("file:/{encoded}?mode=ro&immutable=1")
+    };
+    let flags =
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&uri, flags)
         .map_err(|e| io::Error::other(e.to_string()))?;
     let res: String = conn
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
         .map_err(|e| io::Error::other(e.to_string()))?;
     Ok(res == "ok")
 }

@@ -1,4 +1,28 @@
 export type SourceOs = "windows" | "macos";
+export type ProgressPhase =
+  | "preparing"
+  | "scanning"
+  | "staging"
+  | "writing"
+  | "backing_up"
+  | "restoring"
+  | "rewriting"
+  | "merging"
+  | "verifying";
+
+export interface MigrationProgress {
+  phase: ProgressPhase;
+  current_item: string | null;
+  completed_files: number;
+  total_files: number;
+  remaining_files: number;
+  completed_bytes: number;
+  total_bytes: number;
+  percent: number;
+  elapsed_ms: number;
+  eta_seconds: number | null;
+  recent_items: string[];
+}
 export type RecoveryStatus =
   | "prepared"
   | "applying"
@@ -157,6 +181,30 @@ export interface CreatePackageRequest {
   generated_image_ids: string[];
   include_mcp_config?: boolean;
   include_brain_logs?: boolean;
+  base_selection_id?: string | null;
+  update_in_place?: boolean;
+}
+
+export interface LoadedBasePackage {
+  base_selection_id: string;
+  package_path: string;
+  package_id: string;
+  archive_hash: string;
+  created_at: string;
+  source_os: SourceOs;
+  previous_counts: ContentCounts;
+  matched_project_ids: string[];
+  matched_conversation_ids: string[];
+  matched_skill_ids: string[];
+  matched_plugin_ids: string[];
+  matched_generated_image_ids: string[];
+  include_mcp_config: boolean;
+  include_brain_logs: boolean;
+  new_conversation_ids: string[];
+  updated_conversation_ids: string[];
+  new_project_ids: string[];
+  missing_projects_count: number;
+  missing_conversations_count: number;
 }
 
 export interface CreatePackageReport {
@@ -166,6 +214,9 @@ export interface CreatePackageReport {
   counts: ContentCounts;
   archive_hash: string;
   reveal_id: string;
+  reused_files?: number;
+  updated_files?: number;
+  parent_package_id?: string | null;
 }
 
 export interface PackageManifest {

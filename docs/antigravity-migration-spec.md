@@ -29,16 +29,33 @@ Google Antigravity uses a unified `~/.gemini` root across both Windows (`%USERPR
 
 ---
 
-## 2. `.rehome` Archive Format (`format: "antigravity-rehome"`, `schema_version: 1`)
+## 2. `.rehome` Archive Format (`format: "antigravity-rehome"`, `schema_version: 2`, backward-compatible with `v1`)
 
-A `.rehome` file is a deterministic ZIP archive (stored or deflated) containing:
+### 2.1 `.rehome` v2 (`ARH2`) Binary Container (Default since v0.2.0)
+
+`.rehome` v2 replaces per-file Deflate ZIP with a multi-threaded, content-addressed, append-only container:
 
 ```text
-manifest.json                                    # PackageManifest (written last after checksums)
-checksums.sha256                                 # "<sha256>  <normalized_entry_path>\n" for all payload entries
+[ 16-byte Header ]        b"ARH2REHM" + u32 LE version (2) + u32 LE flags (0)
+[ Data Blocks 0..N ]      Sequential blocks:
+                            codec=0 (RAW): pre-compressed media/archives stored verbatim (zero wasted CPU)
+                            codec=1 (ZSTD): ~32 MB Solid Zstd blocks (level 7+, 64 MB LDM window) grouped by file type
+[ Metadata Index ]        Zstd-compressed UTF-8 JSON (`V2Index`: generation, PackageManifest, blocks[], entries[])
+[ 48-byte Footer ]        b"ARH2END!" + u64 LE meta_offset + u64 LE meta_len + u64 LE generation
+                          + u64 LE prev_footer_end + 8-byte SHA-256 prefix of compressed metadata
+```
+
+- **Content-Addressed Deduplication (CAS)**: Identical files (by SHA-256) within an export or across overlay generations share a single `(block_id, offset_in_block)` reference.
+- **O(1) Metadata Inspection & Merkle Hash**: Reading the manifest/index requires only a single 48-byte EOF seek (`< 5 ms` on multi-GB packages). The package identity hash is `SHA-256(meta_compressed || footer_bytes)`, which transitively commits to every `block.stored_sha256` and every `entry.sha256`.
+- **Append-Only Single-File Overlay**: In-place overlay updates (`base_package_path == output_path`) append only new/modified delta blocks + a new generation metadata index + 48-byte footer to EOF (`O(delta)` I/O). On any write error, the file is truncated back to `orig_len` so the previous generation stays intact. Automatic compaction runs when saving to a new file or when dead bytes exceed both 40% and 48 MB.
+- **Legacy v1 Compatibility**: Both the Desktop app (Rust) and Python CLI (`core-py`) auto-detect the magic header (`ARH2REHM` vs `PK\x03\x04`) and seamlessly inspect, plan, restore, and upgrade legacy v1 ZIP `.rehome` archives.
+
+Logical payload paths stored inside `V2Index.entries` (and legacy v1 ZIP):
+
+```text
 projects/<project_id>/files/...                  # Selected project workspace trees
 antigravity/config/projects/<project_id>.json    # Project definitions for selected projects/conversations
-antigravity/conversations/<cid>.db               # Checkpointed SQLite DB per selected conversation (+ linked children)
+antigravity/conversations/<cid>.db               # Checkpointed DELETE-mode SQLite DB (+ optional VACUUM)
 antigravity/metadata/summaries.json              # Selected rows from conversation_summaries.db
 antigravity/metadata/raw_summaries/<cid>.pb      # Raw protobuf summary blob per conversation
 antigravity/metadata/fts.json                    # Selected rows from conversations_fts
