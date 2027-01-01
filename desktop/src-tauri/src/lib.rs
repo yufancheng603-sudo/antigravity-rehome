@@ -13,8 +13,10 @@ pub fn run() {
         .manage(workflow::WorkflowState::default())
         .setup(|app| {
             #[cfg(any(target_os = "macos", windows))]
-            app.handle()
-                .plugin(tauri_plugin_updater::Builder::new().build())?;
+            if app.config().plugins.0.contains_key("updater") {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
